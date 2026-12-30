@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := help
 
-# Banco usado por migrate-up e migrate-status; por padrão, o do Docker Compose.
+# Banco usado por run, migrate-up e migrate-status; por padrão, o do Docker Compose.
 MONGO_URI ?= mongodb://localhost:27017/?directConnection=true
 
 .PHONY: help run build test test-integration lint migrate-up migrate-status up down logs
@@ -9,7 +9,7 @@ help: ## Lista os comandos disponíveis
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/'
 
 run: ## Executa a API localmente
-	go run ./cmd/api
+	MONGO_URI="$(MONGO_URI)" go run ./cmd/api
 
 build: ## Compila os executáveis em bin/
 	go build -o bin/ ./cmd/...

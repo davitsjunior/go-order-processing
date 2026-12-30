@@ -17,13 +17,21 @@ func TestLoadValid(t *testing.T) {
 		want Config
 	}{
 		"defaults": {
-			want: Config{HTTPAddr: ":8080", LogLevel: slog.LevelInfo, ShutdownTimeout: 8 * time.Second},
+			env: map[string]string{"MONGO_URI": "mongodb://db"},
+			want: Config{
+				HTTPAddr: ":8080", LogLevel: slog.LevelInfo, ShutdownTimeout: 8 * time.Second,
+				MongoURI: "mongodb://db", MongoDatabase: "order_processing",
+			},
 		},
 		"custom values": {
 			env: map[string]string{
 				"HTTP_ADDR": "127.0.0.1:9090", "LOG_LEVEL": "debug", "SHUTDOWN_TIMEOUT": "500ms",
+				"MONGO_URI": "mongodb://db", "MONGO_DATABASE": "other",
 			},
-			want: Config{HTTPAddr: "127.0.0.1:9090", LogLevel: slog.LevelDebug, ShutdownTimeout: 500 * time.Millisecond},
+			want: Config{
+				HTTPAddr: "127.0.0.1:9090", LogLevel: slog.LevelDebug, ShutdownTimeout: 500 * time.Millisecond,
+				MongoURI: "mongodb://db", MongoDatabase: "other",
+			},
 		},
 	}
 
@@ -49,11 +57,14 @@ func TestLoadInvalid(t *testing.T) {
 		"duration without unit": {"SHUTDOWN_TIMEOUT", "8"},
 		"zero duration":         {"SHUTDOWN_TIMEOUT", "0s"},
 		"negative duration":     {"SHUTDOWN_TIMEOUT", "-1s"},
+		"missing mongo URI":     {"MONGO_URI", ""},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			_, err := Load(envFrom(map[string]string{tt.key: tt.value}))
+			env := map[string]string{"MONGO_URI": "mongodb://db"}
+			env[tt.key] = tt.value
+			_, err := Load(envFrom(env))
 			if err == nil {
 				t.Fatalf("Load() with %s=%q: expected error", tt.key, tt.value)
 			}
@@ -71,7 +82,7 @@ func TestLoadReportsAllErrors(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load() expected error")
 	}
-	for _, key := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT"} {
+	for _, key := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "MONGO_URI"} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("error %q does not mention %s", err, key)
 		}

@@ -1,7 +1,8 @@
 # Migrations do MongoDB
 
 A estrutura do banco (coleções e índices) evolui por migrations escritas em Go, em
-`internal/migrations`, e aplicadas pelo executável `migrate`. A API não executa migrations.
+`internal/migrations`, e aplicadas pelo executável `migrate`. A API não executa migrations:
+ela só confere, ao iniciar, se a que ela exige já foi aplicada.
 
 ## Executar
 
@@ -38,6 +39,7 @@ make migrate-up MONGO_URI="mongodb://localhost:37017/?directConnection=true"
 ```
 VERSION  NAME           STATUS   ATTEMPTS  FINISHED AT           NOTES
 0001     create_orders  applied  1         2026-12-30T04:57:57Z
+0002     create_outbox  applied  1         2026-12-30T15:20:10Z
 ```
 
 | Status | Significado |
@@ -55,7 +57,7 @@ O histórico fica na coleção `schema_migrations`.
 
    ```go
    var addOrdersStatusIndex = Migration{
-   	Version: 2,
+   	Version: 3,
    	Name:    "add_orders_status_index",
    	Up: func(ctx context.Context, db *mongo.Database) error {
    		_, err := db.Collection("orders").Indexes().CreateOne(ctx, mongo.IndexModel{

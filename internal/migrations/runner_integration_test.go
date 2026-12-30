@@ -65,6 +65,19 @@ func TestApplicationMigrationsEnforceUniqueOrderID(t *testing.T) {
 	}
 }
 
+func TestApplicationMigrationsEnforceUniqueEventID(t *testing.T) {
+	db := mongotest.NewDatabase(t)
+	mustUp(t, newRunner(t, db, All()...))
+
+	event := bson.D{{Key: "event_id", Value: "same"}}
+	if _, err := db.Collection("outbox").InsertOne(t.Context(), event); err != nil {
+		t.Fatalf("first insert: %v", err)
+	}
+	if _, err := db.Collection("outbox").InsertOne(t.Context(), event); !mongo.IsDuplicateKeyError(err) {
+		t.Errorf("second insert error = %v, want duplicate key", err)
+	}
+}
+
 // Executar Up diretamente ignora o histórico: verifica a migration, não o Runner.
 func TestApplicationMigrationsAreIdempotent(t *testing.T) {
 	db := mongotest.NewDatabase(t)
@@ -273,5 +286,26 @@ func TestStatusFlagsUnknownMigration(t *testing.T) {
 	entries := mustStatus(t, older)
 	if len(entries) != 2 || entries[0].Unknown || !entries[1].Unknown {
 		t.Errorf("Status() = %+v, want only version 2 unknown", entries)
+	}
+}
+
+func TestCheckApplied(t *testing.T) {
+	db := mongotest.NewDatabase(t)
+	broken := Migration{Version: 2, Name: "b", Up: func(context.Context, *mongo.Database) error {
+		return errors.New("broken")
+	}}
+	r := newRunner(t, db, Migration{Version: 1, Name: "a", Up: noop}, broken)
+
+	if err := CheckApplied(t.Context(), db, 1); !errors.Is(err, ErrOutdated) {
+		t.Errorf("empty database: error = %v, want %v", err, ErrOutdated)
+	}
+	if err := r.Up(t.Context()); err == nil {
+		t.Fatal("Up() expected error")
+	}
+	if err := CheckApplied(t.Context(), db, 1); err != nil {
+		t.Errorf("applied migration: unexpected error %v", err)
+	}
+	if err := CheckApplied(t.Context(), db, 2); !errors.Is(err, ErrOutdated) {
+		t.Errorf("failed migration: error = %v, want %v", err, ErrOutdated)
 	}
 }

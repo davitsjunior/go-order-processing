@@ -2,6 +2,7 @@
 package httpapi
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"time"
@@ -15,21 +16,30 @@ const (
 	idleTimeout       = 60 * time.Second
 )
 
+// Dependencies reúne o que as rotas utilizam.
+type Dependencies struct {
+	Orders OrderCreator
+	Ready  func(context.Context) error // retorna erro se a API não puder atender
+	Logger *slog.Logger
+}
+
 // NewServer cria o servidor HTTP com rotas e timeouts, sem iniciá-lo.
-func NewServer(addr string, logger *slog.Logger) *http.Server {
+func NewServer(addr string, deps Dependencies) *http.Server {
 	return &http.Server{
 		Addr:              addr,
-		Handler:           newRouter(logger),
+		Handler:           newRouter(deps),
 		ReadHeaderTimeout: readHeaderTimeout,
 		ReadTimeout:       readTimeout,
 		WriteTimeout:      writeTimeout,
 		IdleTimeout:       idleTimeout,
-		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
+		ErrorLog:          slog.NewLogLogger(deps.Logger.Handler(), slog.LevelError),
 	}
 }
 
-func newRouter(logger *slog.Logger) http.Handler {
+func newRouter(deps Dependencies) http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("GET /health/live", handleLive(logger))
+	mux.Handle("GET /health/live", handleLive(deps.Logger))
+	mux.Handle("GET /health/ready", handleReady(deps.Ready, deps.Logger))
+	mux.Handle("POST /orders", handleCreateOrder(deps.Orders, createOrderTimeout, deps.Logger))
 	return mux
 }

@@ -13,9 +13,21 @@ import (
 	"syscall"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
 	"github.com/davitsjunior/go-order-processing/internal/config"
 	"github.com/davitsjunior/go-order-processing/internal/httpapi"
+	"github.com/davitsjunior/go-order-processing/internal/migrations"
+	"github.com/davitsjunior/go-order-processing/internal/mongodb"
+	"github.com/davitsjunior/go-order-processing/internal/order"
 )
+
+// Última migration de que esta versão da API depende.
+const requiredMigration = 2
+
+// Prazo das operações do MongoDB que não têm um próprio, como confirmar ou abortar
+// uma transação. Somado ao prazo de criar um pedido, cabe nos 8 s do encerramento.
+const mongoTimeout = 3 * time.Second
 
 func main() {
 	// os.Exit não executa defers; por isso toda a lógica fica em run.
@@ -25,7 +37,7 @@ func main() {
 	}
 }
 
-func run(ctx context.Context, getenv func(string) string, logOutput io.Writer) error {
+func run(ctx context.Context, getenv func(string) string, logOutput io.Writer) (err error) {
 	cfg, err := config.Load(getenv)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
@@ -40,7 +52,24 @@ func run(ctx context.Context, getenv func(string) string, logOutput io.Writer) e
 	// Após o primeiro sinal, devolve o comportamento padrão: um segundo encerra na hora.
 	context.AfterFunc(ctx, stop)
 
-	return serve(ctx, httpapi.NewServer(cfg.HTTPAddr, logger), cfg.ShutdownTimeout, logger)
+	client, err := mongodb.Connect(ctx, cfg.MongoURI, options.Client().SetTimeout(mongoTimeout))
+	if err != nil {
+		return err
+	}
+	// Executa depois de serve: as requisições em andamento ainda usam o banco.
+	defer func() { err = errors.Join(err, mongodb.Disconnect(ctx, client)) }()
+
+	db := client.Database(cfg.MongoDatabase)
+	if err := migrations.CheckApplied(ctx, db, requiredMigration); err != nil {
+		return err
+	}
+
+	srv := httpapi.NewServer(cfg.HTTPAddr, httpapi.Dependencies{
+		Orders: order.NewService(mongodb.NewOrderStore(db)),
+		Ready:  func(ctx context.Context) error { return mongodb.Ping(ctx, client) },
+		Logger: logger,
+	})
+	return serve(ctx, srv, cfg.ShutdownTimeout, logger)
 }
 
 // serve mantém srv no ar até ctx ser cancelado e então espera, por no máximo

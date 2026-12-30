@@ -19,11 +19,13 @@ const (
 	defaultMongoDatabase   = "order_processing"
 )
 
-// Config reúne a configuração já validada da aplicação.
+// Config reúne a configuração já validada da API.
 type Config struct {
 	HTTPAddr        string
 	LogLevel        slog.Level
 	ShutdownTimeout time.Duration
+	MongoURI        string
+	MongoDatabase   string
 }
 
 // Load monta a configuração a partir de getenv (em produção, os.Getenv).
@@ -39,16 +41,24 @@ func Load(getenv func(string) string) (Config, error) {
 	addr, addrErr := parseAddr(valueOr("HTTP_ADDR", defaultHTTPAddr))
 	level, levelErr := parseLogLevel(valueOr("LOG_LEVEL", defaultLogLevel))
 	timeout, timeoutErr := parsePositiveDuration(valueOr("SHUTDOWN_TIMEOUT", defaultShutdownTimeout))
+	uri, uriErr := requireMongoURI(getenv)
 
 	if err := errors.Join(
 		wrap("HTTP_ADDR", addrErr),
 		wrap("LOG_LEVEL", levelErr),
 		wrap("SHUTDOWN_TIMEOUT", timeoutErr),
+		wrap("MONGO_URI", uriErr),
 	); err != nil {
 		return Config{}, err
 	}
 
-	return Config{HTTPAddr: addr, LogLevel: level, ShutdownTimeout: timeout}, nil
+	return Config{
+		HTTPAddr:        addr,
+		LogLevel:        level,
+		ShutdownTimeout: timeout,
+		MongoURI:        uri,
+		MongoDatabase:   valueOr("MONGO_DATABASE", defaultMongoDatabase),
+	}, nil
 }
 
 // Migrate reúne a configuração do executável de migrations.
@@ -58,14 +68,9 @@ type Migrate struct {
 	LogLevel      slog.Level
 }
 
-// LoadMigrate monta a configuração do executável de migrations. MONGO_URI não tem
-// padrão: um valor presumido poderia alterar o banco errado.
+// LoadMigrate monta a configuração do executável de migrations.
 func LoadMigrate(getenv func(string) string) (Migrate, error) {
-	var uriErr error
-	uri := getenv("MONGO_URI")
-	if uri == "" {
-		uriErr = errors.New("is required")
-	}
+	uri, uriErr := requireMongoURI(getenv)
 	level, levelErr := parseLogLevel(cmp.Or(getenv("LOG_LEVEL"), defaultLogLevel))
 
 	if err := errors.Join(wrap("MONGO_URI", uriErr), wrap("LOG_LEVEL", levelErr)); err != nil {
@@ -76,6 +81,15 @@ func LoadMigrate(getenv func(string) string) (Migrate, error) {
 		MongoDatabase: cmp.Or(getenv("MONGO_DATABASE"), defaultMongoDatabase),
 		LogLevel:      level,
 	}, nil
+}
+
+// requireMongoURI não presume um padrão: ele poderia levar ao banco errado.
+func requireMongoURI(getenv func(string) string) (string, error) {
+	uri := getenv("MONGO_URI")
+	if uri == "" {
+		return "", errors.New("is required")
+	}
+	return uri, nil
 }
 
 func wrap(key string, err error) error {
