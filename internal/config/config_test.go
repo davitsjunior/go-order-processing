@@ -77,3 +77,44 @@ func TestLoadReportsAllErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadMigrate(t *testing.T) {
+	const uri = "mongodb://localhost:27017"
+	tests := map[string]struct {
+		env  map[string]string
+		want Migrate
+	}{
+		"defaults": {
+			env:  map[string]string{"MONGO_URI": uri},
+			want: Migrate{MongoURI: uri, MongoDatabase: "order_processing", LogLevel: slog.LevelInfo},
+		},
+		"custom values": {
+			env:  map[string]string{"MONGO_URI": uri, "MONGO_DATABASE": "other", "LOG_LEVEL": "warn"},
+			want: Migrate{MongoURI: uri, MongoDatabase: "other", LogLevel: slog.LevelWarn},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := LoadMigrate(envFrom(tt.env))
+			if err != nil {
+				t.Fatalf("LoadMigrate() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("LoadMigrate() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadMigrateReportsAllErrors(t *testing.T) {
+	_, err := LoadMigrate(envFrom(map[string]string{"LOG_LEVEL": "x"}))
+	if err == nil {
+		t.Fatal("LoadMigrate() expected error")
+	}
+	for _, key := range []string{"MONGO_URI", "LOG_LEVEL"} {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("error %q does not mention %s", err, key)
+		}
+	}
+}

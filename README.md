@@ -2,7 +2,7 @@
 
 Sistema de processamento assíncrono de pedidos em Go.
 
-> 🚧 Em desenvolvimento. No momento, existem a estrutura inicial da API e a infraestrutura local. A API ainda não se conecta ao MongoDB nem ao Kafka.
+> 🚧 Em desenvolvimento. No momento, existem a estrutura inicial da API, a infraestrutura local e as migrations do banco. A API ainda não se conecta ao MongoDB nem ao Kafka.
 
 ## Execução com Docker
 
@@ -15,8 +15,11 @@ curl http://localhost:8080/health/live
 # {"status":"ok"}
 ```
 
-A primeira execução baixa as imagens e pode demorar alguns minutos. O serviço
-`mongodb_init` aparece como `Exited (0)`: ele só inicia o replica set e termina.
+A primeira execução baixa as imagens e pode demorar alguns minutos. Dois serviços
+executam uma tarefa e terminam, aparecendo como `Exited (0)`:
+
+- `mongodb_init` inicia o replica set.
+- `migrate` cria e atualiza a estrutura do banco. Veja [Migrations](docs/MIGRATIONS.md).
 
 | Serviço | Endereço na sua máquina | Endereço entre contêineres |
 |---|---|---|
@@ -51,8 +54,11 @@ Se alguma porta estiver ocupada, copie `.env.example` para `.env` e altere-a.
 | `make run` | Executa a API localmente |
 | `make build` | Compila os executáveis em `bin/` |
 | `make test` | Executa os testes com detector de condições de corrida |
+| `make test-integration` | Executa todos os testes, com um MongoDB real e descartável (requer Docker) |
 | `make lint` | Executa a análise estática |
-| `make up` | Sobe o ambiente com Docker Compose, recompilando a API |
+| `make migrate-up` | Aplica as migrations pendentes |
+| `make migrate-status` | Mostra a situação das migrations |
+| `make up` | Sobe o ambiente com Docker Compose, recompilando as aplicações |
 | `make down` | Para o ambiente, preservando os dados |
 | `make logs` | Acompanha os logs dos serviços |
 
