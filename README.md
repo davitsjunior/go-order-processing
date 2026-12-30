@@ -2,7 +2,30 @@
 
 Sistema de processamento assíncrono de pedidos em Go.
 
-> 🚧 Em desenvolvimento. No momento, existem a estrutura inicial da API, a infraestrutura local e as migrations do banco. A API ainda não se conecta ao MongoDB nem ao Kafka.
+> 🚧 Em desenvolvimento. No momento, existem a estrutura inicial da API, a infraestrutura local, as migrations do banco e as regras do pedido. A API ainda não recebe pedidos nem se conecta ao MongoDB e ao Kafka.
+
+## Regras do pedido
+
+```mermaid
+stateDiagram-v2
+    [*] --> CRIADO
+    CRIADO --> PROCESSANDO
+    PROCESSANDO --> PROCESSADO
+    PROCESSANDO --> FALHOU
+    PROCESSADO --> [*]
+    FALHOU --> [*]
+```
+
+Qualquer outra mudança de estado é recusada. `FALHOU` é uma **evolução**, que não faz
+parte do desafio original: evita que um pedido com falha definitiva fique em
+`PROCESSANDO` para sempre.
+
+| Campo | Regra |
+|---|---|
+| `product` | De 1 a 200 caracteres, sem contar espaços no início e no fim |
+| `quantity` | De 1 a 10.000 |
+
+Esses limites são escolhas deste projeto.
 
 ## Execução com Docker
 
