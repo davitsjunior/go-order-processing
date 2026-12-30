@@ -1,0 +1,26 @@
+# IntelliJ IDEA
+.idea/
+
+# Documento interno do desafio técnico
+docs/desafio-tecnico.pdf
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Go binaries
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Build directories
+/bin/
+/dist/
+
+# OS files
+.DS_Store
+Thumbs.db
