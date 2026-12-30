@@ -1,0 +1,14 @@
+version: "2"
+
+linters:
+  # "standard" inclui errcheck, govet, ineffassign, staticcheck e unused.
+  default: standard
+  enable:
+    - bodyclose # respostas HTTP não fechadas
+    - errorlint # comparação incorreta de erros embrulhados
+    - gosec     # problemas comuns de segurança
+    - noctx     # chamadas de I/O sem context
+
+formatters:
+  enable:
+    - gofmt

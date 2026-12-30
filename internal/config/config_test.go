@@ -1,0 +1,79 @@
+package config
+
+import (
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+)
+
+func envFrom(values map[string]string) func(string) string {
+	return func(key string) string { return values[key] }
+}
+
+func TestLoadValid(t *testing.T) {
+	tests := map[string]struct {
+		env  map[string]string
+		want Config
+	}{
+		"defaults": {
+			want: Config{HTTPAddr: ":8080", LogLevel: slog.LevelInfo, ShutdownTimeout: 8 * time.Second},
+		},
+		"custom values": {
+			env: map[string]string{
+				"HTTP_ADDR": "127.0.0.1:9090", "LOG_LEVEL": "debug", "SHUTDOWN_TIMEOUT": "500ms",
+			},
+			want: Config{HTTPAddr: "127.0.0.1:9090", LogLevel: slog.LevelDebug, ShutdownTimeout: 500 * time.Millisecond},
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := Load(envFrom(tt.env))
+			if err != nil {
+				t.Fatalf("Load() unexpected error: %v", err)
+			}
+			if got != tt.want {
+				t.Errorf("Load() = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadInvalid(t *testing.T) {
+	tests := map[string]struct{ key, value string }{
+		"address without port":  {"HTTP_ADDR", "localhost"},
+		"non-numeric port":      {"HTTP_ADDR", ":abc"},
+		"port out of range":     {"HTTP_ADDR", ":70000"},
+		"unknown log level":     {"LOG_LEVEL", "verbose"},
+		"duration without unit": {"SHUTDOWN_TIMEOUT", "8"},
+		"zero duration":         {"SHUTDOWN_TIMEOUT", "0s"},
+		"negative duration":     {"SHUTDOWN_TIMEOUT", "-1s"},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := Load(envFrom(map[string]string{tt.key: tt.value}))
+			if err == nil {
+				t.Fatalf("Load() with %s=%q: expected error", tt.key, tt.value)
+			}
+			if !strings.Contains(err.Error(), tt.key) {
+				t.Errorf("error %q does not mention %s", err, tt.key)
+			}
+		})
+	}
+}
+
+func TestLoadReportsAllErrors(t *testing.T) {
+	_, err := Load(envFrom(map[string]string{
+		"HTTP_ADDR": "x", "LOG_LEVEL": "x", "SHUTDOWN_TIMEOUT": "x",
+	}))
+	if err == nil {
+		t.Fatal("Load() expected error")
+	}
+	for _, key := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT"} {
+		if !strings.Contains(err.Error(), key) {
+			t.Errorf("error %q does not mention %s", err, key)
+		}
+	}
+}
