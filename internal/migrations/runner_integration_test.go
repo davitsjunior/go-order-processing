@@ -78,6 +78,44 @@ func TestApplicationMigrationsEnforceUniqueEventID(t *testing.T) {
 	}
 }
 
+func TestApplicationMigrationsCreateOutboxIndexes(t *testing.T) {
+	db := mongotest.NewDatabase(t)
+	mustUp(t, newRunner(t, db, All()...))
+
+	cursor, err := db.Collection("outbox").Indexes().List(t.Context())
+	if err != nil {
+		t.Fatalf("list indexes: %v", err)
+	}
+	var indexes []struct {
+		Name    string `bson:"name"`
+		Expire  int    `bson:"expireAfterSeconds"`
+		Partial struct {
+			Status string `bson:"status"`
+		} `bson:"partialFilterExpression"`
+	}
+	if err := cursor.All(t.Context(), &indexes); err != nil {
+		t.Fatalf("read indexes: %v", err)
+	}
+	found := 0
+	for _, index := range indexes {
+		switch index.Name {
+		case "ix_outbox_pending":
+			found++
+			if index.Partial.Status != "PENDENTE" {
+				t.Errorf("pending index covers status %q", index.Partial.Status)
+			}
+		case "ttl_outbox_published_at":
+			found++
+			if want := int((7 * 24 * time.Hour).Seconds()); index.Expire != want {
+				t.Errorf("TTL = %d s, want %d", index.Expire, want)
+			}
+		}
+	}
+	if found != 2 {
+		t.Errorf("indexes = %+v, want pending and TTL", indexes)
+	}
+}
+
 // Executar Up diretamente ignora o histórico: verifica a migration, não o Runner.
 func TestApplicationMigrationsAreIdempotent(t *testing.T) {
 	db := mongotest.NewDatabase(t)

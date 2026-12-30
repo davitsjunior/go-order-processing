@@ -2,7 +2,7 @@
 
 Sistema de processamento assíncrono de pedidos em Go.
 
-> 🚧 Em desenvolvimento. No momento, a API registra pedidos no MongoDB, junto com o evento a publicar. O envio ao Kafka e o processamento pelo Worker ainda não existem: os pedidos permanecem em `CRIADO`.
+> 🚧 Em desenvolvimento. No momento, a API registra pedidos e o Dispatcher publica os eventos no Kafka. O Worker, que os processará, ainda não existe: os pedidos permanecem em `CRIADO`.
 
 ## API
 
@@ -42,6 +42,34 @@ juntos, na mesma transação (*Transactional Outbox*).
 | `GET /health/live` | O processo está vivo |
 | `GET /health/ready` | O MongoDB também responde; caso contrário, 503 |
 
+## Publicação dos eventos
+
+```mermaid
+flowchart LR
+    C[Cliente] --> A[API]
+    A -- pedido e evento, na mesma transação --> M[(MongoDB)]
+    M -- eventos pendentes --> D[Dispatcher]
+    D --> K[[Kafka: orders.created.v1]]
+```
+
+O `dispatcher` publica os eventos pendentes, usando o `order_id` como chave. Com o Kafka
+fora do ar, a API continua aceitando pedidos, e os eventos são publicados quando ele volta.
+
+| Situação do evento | Significado |
+|---|---|
+| `PENDENTE` | Aguarda publicação. Após uma falha temporária, é tentado de novo, sem limite, com espera de até 60 s |
+| `PUBLICADO` | Confirmado pelo Kafka. Apagado automaticamente após 7 dias |
+| `FALHOU` | Recusado em definitivo pelo Kafka. Não é apagado; o motivo está em `last_error` |
+
+A entrega é "pelo menos uma vez": a mesma mensagem pode ser publicada mais de uma vez.
+
+Para ver as mensagens:
+
+```bash
+docker compose exec message_broker /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic orders.created.v1 --from-beginning
+```
+
 ## Regras do pedido
 
 ```mermaid
@@ -76,10 +104,11 @@ curl http://localhost:8080/health/ready
 # {"status":"ok"}
 ```
 
-A primeira execução baixa as imagens e pode demorar alguns minutos. Dois serviços
+A primeira execução baixa as imagens e pode demorar alguns minutos. Três serviços
 executam uma tarefa e terminam, aparecendo como `Exited (0)`:
 
 - `mongodb_init` inicia o replica set.
+- `message_broker_init` cria o tópico do Kafka.
 - `migrate` cria e atualiza a estrutura do banco. Veja [Migrations](docs/MIGRATIONS.md).
 
 | Serviço | Endereço na sua máquina | Endereço entre contêineres |
@@ -113,9 +142,10 @@ Se alguma porta estiver ocupada, copie `.env.example` para `.env` e altere-a.
 | Comando | Descrição |
 |---|---|
 | `make run` | Executa a API localmente, com o MongoDB do Docker Compose |
+| `make run-dispatcher` | Executa o Dispatcher localmente, com o ambiente do Docker Compose |
 | `make build` | Compila os executáveis em `bin/` |
 | `make test` | Executa os testes com detector de condições de corrida |
-| `make test-integration` | Executa todos os testes, com um MongoDB real e descartável (requer Docker) |
+| `make test-integration` | Executa todos os testes, com MongoDB e Kafka reais e descartáveis (requer Docker) |
 | `make lint` | Executa a análise estática |
 | `make migrate-up` | Aplica as migrations pendentes |
 | `make migrate-status` | Mostra a situação das migrations |
@@ -135,3 +165,12 @@ Se alguma porta estiver ocupada, copie `.env.example` para `.env` e altere-a.
 | `HTTP_ADDR` | `:8080` | Endereço em que a API escuta |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error` |
 | `SHUTDOWN_TIMEOUT` | `8s` | Prazo para concluir requisições ao encerrar |
+
+## Configuração do Dispatcher
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `MONGO_URI` | nenhum, obrigatória | Endereço do MongoDB |
+| `MONGO_DATABASE` | `order_processing` | Nome do banco |
+| `KAFKA_BROKERS` | nenhum, obrigatória | Endereços `host:porta`, separados por vírgula |
+| `LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error` |

@@ -26,6 +26,24 @@ services:
     mem_limit: 128m
     restart: on-failure
 
+  # Publica no Kafka os eventos gravados pela API. Pode haver mais de uma instância.
+  dispatcher:
+    build:
+      context: .
+      args:
+        SERVICE: dispatcher
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      KAFKA_BROKERS: message_broker:9092
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      message_broker_init:
+        condition: service_completed_successfully
+    mem_limit: 128m
+    restart: on-failure
+
   mongodb:
     image: mongo:7.0.50
     # Transações exigem replica set, mesmo com um único nó.
@@ -129,6 +147,26 @@ services:
       start_interval: 3s
     mem_limit: 1g
     restart: on-failure
+
+  # Cria os tópicos e termina. Repetir não tem efeito.
+  message_broker_init:
+    image: apache/kafka:4.3.2
+    depends_on:
+      message_broker:
+        condition: service_healthy
+    environment:
+      KAFKA_HEAP_OPTS: -Xmx128m
+    entrypoint: ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "message_broker:9092"]
+    # A chave é o order_id: as partições permitem até 6 Workers em paralelo.
+    command: ["--create", "--if-not-exists", "--topic", "orders.created.v1", "--partitions", "6", "--replication-factor", "1"]
+    volumes:
+      - type: tmpfs
+        target: /etc/kafka/secrets
+      - type: tmpfs
+        target: /mnt/shared/config
+      - type: tmpfs
+        target: /var/lib/kafka/data
+    mem_limit: 256m
 
 volumes:
   mongodb_data:

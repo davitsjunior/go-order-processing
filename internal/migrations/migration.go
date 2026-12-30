@@ -27,6 +27,7 @@ func All() []Migration {
 	return []Migration{
 		createOrders,
 		createOutbox,
+		addOutboxDispatchIndexes,
 	}
 }
 

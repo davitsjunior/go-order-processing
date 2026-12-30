@@ -17,8 +17,6 @@ import (
 const (
 	ordersCollection = "orders"
 	outboxCollection = "outbox"
-
-	outboxPending = "PENDENTE"
 )
 
 // OrderStore grava pedidos no MongoDB. Implementa order.Store.
