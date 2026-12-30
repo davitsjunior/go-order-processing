@@ -26,6 +26,7 @@ type Migration struct {
 func All() []Migration {
 	return []Migration{
 		createOrders,
+		createOutbox,
 	}
 }
 

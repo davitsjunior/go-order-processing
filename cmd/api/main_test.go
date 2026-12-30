@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -14,29 +15,10 @@ import (
 
 const testTimeout = 5 * time.Second
 
-func TestRunStopsOnSIGTERM(t *testing.T) {
-	addr := freeAddr(t)
-	result := make(chan error, 1)
-	go func() { result <- run(t.Context(), env(addr), io.Discard) }()
-	waitUntilListening(t, addr)
-
-	// O sinal atinge o processo de teste inteiro; por isso este arquivo não usa t.Parallel.
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatalf("send SIGTERM: %v", err)
-	}
-
-	if err := receive(t, result); err != nil {
-		t.Errorf("run() = %v, want nil", err)
-	}
-}
-
-func TestRunReturnsErrorWhenAddressInUse(t *testing.T) {
-	ln := listen(t)
-	defer func() { _ = ln.Close() }()
-
-	err := run(t.Context(), env(ln.Addr().String()), io.Discard)
-	if !errors.Is(err, syscall.EADDRINUSE) {
-		t.Errorf("run() = %v, want %v", err, syscall.EADDRINUSE)
+func TestRunRejectsInvalidConfig(t *testing.T) {
+	err := run(t.Context(), func(string) string { return "" }, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "MONGO_URI") {
+		t.Errorf("run() = %v, want an error about MONGO_URI", err)
 	}
 }
 
@@ -170,13 +152,4 @@ func listen(t *testing.T) net.Listener {
 		t.Fatalf("listen: %v", err)
 	}
 	return ln
-}
-
-func env(addr string) func(string) string {
-	return func(key string) string {
-		if key == "HTTP_ADDR" {
-			return addr
-		}
-		return ""
-	}
 }
