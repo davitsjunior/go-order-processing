@@ -1,0 +1,6 @@
+# Ignora tudo e libera só o necessário para compilar.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
