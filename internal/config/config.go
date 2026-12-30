@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -81,6 +82,50 @@ func LoadMigrate(getenv func(string) string) (Migrate, error) {
 		MongoDatabase: cmp.Or(getenv("MONGO_DATABASE"), defaultMongoDatabase),
 		LogLevel:      level,
 	}, nil
+}
+
+// Dispatcher reúne a configuração do executável que publica os eventos.
+type Dispatcher struct {
+	MongoURI      string
+	MongoDatabase string
+	KafkaBrokers  []string
+	LogLevel      slog.Level
+}
+
+// LoadDispatcher monta a configuração do Dispatcher.
+func LoadDispatcher(getenv func(string) string) (Dispatcher, error) {
+	uri, uriErr := requireMongoURI(getenv)
+	brokers, brokersErr := parseBrokers(getenv("KAFKA_BROKERS"))
+	level, levelErr := parseLogLevel(cmp.Or(getenv("LOG_LEVEL"), defaultLogLevel))
+
+	if err := errors.Join(
+		wrap("MONGO_URI", uriErr),
+		wrap("KAFKA_BROKERS", brokersErr),
+		wrap("LOG_LEVEL", levelErr),
+	); err != nil {
+		return Dispatcher{}, err
+	}
+	return Dispatcher{
+		MongoURI:      uri,
+		MongoDatabase: cmp.Or(getenv("MONGO_DATABASE"), defaultMongoDatabase),
+		KafkaBrokers:  brokers,
+		LogLevel:      level,
+	}, nil
+}
+
+// parseBrokers lê uma lista de endereços host:porta separados por vírgula.
+func parseBrokers(value string) ([]string, error) {
+	if value == "" {
+		return nil, errors.New("is required")
+	}
+	brokers := strings.Split(value, ",")
+	for i, broker := range brokers {
+		brokers[i] = strings.TrimSpace(broker)
+		if _, err := parseAddr(brokers[i]); err != nil {
+			return nil, err
+		}
+	}
+	return brokers, nil
 }
 
 // requireMongoURI não presume um padrão: ele poderia levar ao banco errado.

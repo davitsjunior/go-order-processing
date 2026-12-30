@@ -1,9 +1,10 @@
 .DEFAULT_GOAL := help
 
-# Banco usado por run, migrate-up e migrate-status; por padrão, o do Docker Compose.
+# Banco e broker usados pelos comandos que executam fora do Docker; por padrão, os do Compose.
 MONGO_URI ?= mongodb://localhost:27017/?directConnection=true
+KAFKA_BROKERS ?= localhost:29092
 
-.PHONY: help run build test test-integration lint migrate-up migrate-status up down logs
+.PHONY: help run run-dispatcher build test test-integration lint migrate-up migrate-status up down logs
 
 help: ## Lista os comandos disponíveis
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/'
@@ -11,13 +12,16 @@ help: ## Lista os comandos disponíveis
 run: ## Executa a API localmente
 	MONGO_URI="$(MONGO_URI)" go run ./cmd/api
 
+run-dispatcher: ## Executa o Dispatcher localmente
+	MONGO_URI="$(MONGO_URI)" KAFKA_BROKERS="$(KAFKA_BROKERS)" go run ./cmd/dispatcher
+
 build: ## Compila os executáveis em bin/
 	go build -o bin/ ./cmd/...
 
 test: ## Executa os testes com detector de condições de corrida
 	go test -race ./...
 
-test-integration: ## Executa todos os testes, com um MongoDB real (requer Docker)
+test-integration: ## Executa todos os testes, com MongoDB e Kafka reais (requer Docker)
 	go test -race -tags=integration ./...
 
 lint: ## Executa a análise estática
