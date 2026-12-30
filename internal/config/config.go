@@ -2,6 +2,7 @@
 package config
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,6 +16,7 @@ const (
 	defaultLogLevel = "info"
 	// Menor que os 10 s que o Docker espera, por padrão, antes de matar o processo.
 	defaultShutdownTimeout = "8s"
+	defaultMongoDatabase   = "order_processing"
 )
 
 // Config reúne a configuração já validada da aplicação.
@@ -47,6 +49,33 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 
 	return Config{HTTPAddr: addr, LogLevel: level, ShutdownTimeout: timeout}, nil
+}
+
+// Migrate reúne a configuração do executável de migrations.
+type Migrate struct {
+	MongoURI      string
+	MongoDatabase string
+	LogLevel      slog.Level
+}
+
+// LoadMigrate monta a configuração do executável de migrations. MONGO_URI não tem
+// padrão: um valor presumido poderia alterar o banco errado.
+func LoadMigrate(getenv func(string) string) (Migrate, error) {
+	var uriErr error
+	uri := getenv("MONGO_URI")
+	if uri == "" {
+		uriErr = errors.New("is required")
+	}
+	level, levelErr := parseLogLevel(cmp.Or(getenv("LOG_LEVEL"), defaultLogLevel))
+
+	if err := errors.Join(wrap("MONGO_URI", uriErr), wrap("LOG_LEVEL", levelErr)); err != nil {
+		return Migrate{}, err
+	}
+	return Migrate{
+		MongoURI:      uri,
+		MongoDatabase: cmp.Or(getenv("MONGO_DATABASE"), defaultMongoDatabase),
+		LogLevel:      level,
+	}, nil
 }
 
 func wrap(key string, err error) error {

@@ -70,6 +70,21 @@ services:
       - type: tmpfs
         target: /data/configdb
 
+  # Aplica as migrations pendentes e termina. Sem pendências, não altera nada.
+  migrate:
+    build:
+      context: .
+      args:
+        SERVICE: migrate
+    command: ["up"]
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      mongodb_init:
+        condition: service_completed_successfully
+    mem_limit: 128m
+
   message_broker:
     image: apache/kafka:4.3.2
     environment:

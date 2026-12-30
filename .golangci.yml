@@ -1,5 +1,10 @@
 version: "2"
 
+run:
+  # Inclui na análise os testes de integração.
+  build-tags:
+    - integration
+
 linters:
   # "standard" inclui errcheck, govet, ineffassign, staticcheck e unused.
   default: standard
