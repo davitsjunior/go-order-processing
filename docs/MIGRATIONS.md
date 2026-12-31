@@ -2,7 +2,7 @@
 
 A estrutura do banco (coleções e índices) evolui por migrations escritas em Go, em
 `internal/migrations`, e aplicadas pelo executável `migrate`. A API não executa migrations:
-ela e o Dispatcher só conferem, ao iniciar, se a que exigem já foi aplicada.
+ela, o Dispatcher e o Worker só conferem, ao iniciar, se a que exigem já foi aplicada.
 
 ## Executar
 

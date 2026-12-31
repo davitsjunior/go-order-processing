@@ -2,7 +2,7 @@
 
 Sistema de processamento assíncrono de pedidos em Go.
 
-> 🚧 Em desenvolvimento. No momento, a API registra pedidos e o Dispatcher publica os eventos no Kafka. O Worker, que os processará, ainda não existe: os pedidos permanecem em `CRIADO`.
+> 🚧 Em desenvolvimento. O fluxo principal está completo: a API registra o pedido, o Dispatcher publica o evento no Kafka e o Worker o processa.
 
 ## API
 
@@ -50,6 +50,8 @@ flowchart LR
     A -- pedido e evento, na mesma transação --> M[(MongoDB)]
     M -- eventos pendentes --> D[Dispatcher]
     D --> K[[Kafka: orders.created.v1]]
+    K --> W[Worker]
+    W -- novo estado do pedido --> M
 ```
 
 O `dispatcher` publica os eventos pendentes, usando o `order_id` como chave. Com o Kafka
@@ -68,6 +70,31 @@ Para ver as mensagens:
 ```bash
 docker compose exec message_broker /opt/kafka/bin/kafka-console-consumer.sh \
   --bootstrap-server localhost:9092 --topic orders.created.v1 --from-beginning
+```
+
+## Processamento dos pedidos
+
+O `worker_service` recebe a mensagem, muda o pedido para `PROCESSANDO`, simula 2 segundos de
+trabalho e o muda para `PROCESSADO`. A posição de leitura no Kafka só é confirmada depois
+disso: se o Worker cair no meio, o pedido é retomado.
+
+| Situação | Comportamento |
+|---|---|
+| MongoDB fora do ar | A mesma mensagem é tentada até dar certo |
+| Mensagem repetida de um pedido concluído | Ignorada |
+| Mensagem inválida ou pedido inexistente | Registrada no log como erro e descartada |
+
+Cada partição é processada em ordem, e as 6 partições, em paralelo: no máximo 3 pedidos por
+segundo. Vários Workers dividem as partições entre si; mais de 6 não aumentam a vazão.
+
+```bash
+docker compose up -d --scale worker_service=2
+```
+
+Para acompanhar os pedidos:
+
+```bash
+docker compose exec mongodb mongosh order_processing --eval 'db.orders.find({}, {_id: 0})'
 ```
 
 ## Regras do pedido
@@ -143,6 +170,7 @@ Se alguma porta estiver ocupada, copie `.env.example` para `.env` e altere-a.
 |---|---|
 | `make run` | Executa a API localmente, com o MongoDB do Docker Compose |
 | `make run-dispatcher` | Executa o Dispatcher localmente, com o ambiente do Docker Compose |
+| `make run-worker` | Executa o Worker localmente, com o ambiente do Docker Compose |
 | `make build` | Compila os executáveis em `bin/` |
 | `make test` | Executa os testes com detector de condições de corrida |
 | `make test-integration` | Executa todos os testes, com MongoDB e Kafka reais e descartáveis (requer Docker) |
@@ -166,7 +194,7 @@ Se alguma porta estiver ocupada, copie `.env.example` para `.env` e altere-a.
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn` ou `error` |
 | `SHUTDOWN_TIMEOUT` | `8s` | Prazo para concluir requisições ao encerrar |
 
-## Configuração do Dispatcher
+## Configuração do Dispatcher e do Worker
 
 | Variável | Padrão | Descrição |
 |---|---|---|

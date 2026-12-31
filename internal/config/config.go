@@ -84,16 +84,16 @@ func LoadMigrate(getenv func(string) string) (Migrate, error) {
 	}, nil
 }
 
-// Dispatcher reúne a configuração do executável que publica os eventos.
-type Dispatcher struct {
+// Background reúne a configuração do Dispatcher e do Worker, que não atendem HTTP.
+type Background struct {
 	MongoURI      string
 	MongoDatabase string
 	KafkaBrokers  []string
 	LogLevel      slog.Level
 }
 
-// LoadDispatcher monta a configuração do Dispatcher.
-func LoadDispatcher(getenv func(string) string) (Dispatcher, error) {
+// LoadBackground monta a configuração do Dispatcher e do Worker.
+func LoadBackground(getenv func(string) string) (Background, error) {
 	uri, uriErr := requireMongoURI(getenv)
 	brokers, brokersErr := parseBrokers(getenv("KAFKA_BROKERS"))
 	level, levelErr := parseLogLevel(cmp.Or(getenv("LOG_LEVEL"), defaultLogLevel))
@@ -103,9 +103,9 @@ func LoadDispatcher(getenv func(string) string) (Dispatcher, error) {
 		wrap("KAFKA_BROKERS", brokersErr),
 		wrap("LOG_LEVEL", levelErr),
 	); err != nil {
-		return Dispatcher{}, err
+		return Background{}, err
 	}
-	return Dispatcher{
+	return Background{
 		MongoURI:      uri,
 		MongoDatabase: cmp.Or(getenv("MONGO_DATABASE"), defaultMongoDatabase),
 		KafkaBrokers:  brokers,

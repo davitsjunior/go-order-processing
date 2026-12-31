@@ -35,7 +35,7 @@ func main() {
 }
 
 func run(ctx context.Context, getenv func(string) string, logOutput io.Writer) (err error) {
-	cfg, err := config.LoadDispatcher(getenv)
+	cfg, err := config.LoadBackground(getenv)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}

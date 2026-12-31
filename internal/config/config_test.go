@@ -131,25 +131,25 @@ func TestLoadMigrateReportsAllErrors(t *testing.T) {
 	}
 }
 
-func TestLoadDispatcher(t *testing.T) {
-	got, err := LoadDispatcher(envFrom(map[string]string{
+func TestLoadBackground(t *testing.T) {
+	got, err := LoadBackground(envFrom(map[string]string{
 		"MONGO_URI": "mongodb://db", "KAFKA_BROKERS": "a:9092, b:9093", "LOG_LEVEL": "warn",
 	}))
 	if err != nil {
-		t.Fatalf("LoadDispatcher() unexpected error: %v", err)
+		t.Fatalf("LoadBackground() unexpected error: %v", err)
 	}
-	want := Dispatcher{
+	want := Background{
 		MongoURI: "mongodb://db", MongoDatabase: "order_processing",
 		KafkaBrokers: []string{"a:9092", "b:9093"}, LogLevel: slog.LevelWarn,
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("LoadDispatcher() = %+v, want %+v", got, want)
+		t.Errorf("LoadBackground() = %+v, want %+v", got, want)
 	}
 }
 
-func TestLoadDispatcherInvalid(t *testing.T) {
+func TestLoadBackgroundInvalid(t *testing.T) {
 	for _, brokers := range []string{"", "a", "a:9092,", "a:x"} {
-		_, err := LoadDispatcher(envFrom(map[string]string{"KAFKA_BROKERS": brokers, "LOG_LEVEL": "x"}))
+		_, err := LoadBackground(envFrom(map[string]string{"KAFKA_BROKERS": brokers, "LOG_LEVEL": "x"}))
 		if err == nil {
 			t.Fatalf("KAFKA_BROKERS=%q: expected error", brokers)
 		}

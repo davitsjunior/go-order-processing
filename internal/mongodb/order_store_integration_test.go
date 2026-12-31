@@ -145,3 +145,50 @@ func TestPing(t *testing.T) {
 		t.Errorf("Ping() after disconnect = %v, want %v", err, mongo.ErrClientDisconnected)
 	}
 }
+
+func TestUpdateStatus(t *testing.T) {
+	db := newMigratedDatabase(t)
+	store := mongodb.NewOrderStore(db)
+	o, event := newOrder(t)
+	if err := store.Create(t.Context(), o, event); err != nil {
+		t.Fatalf("Create() error: %v", err)
+	}
+
+	steps := []struct {
+		to      order.Status
+		from    []order.Status
+		updated bool
+		status  string
+	}{
+		{"PROCESSADO", []order.Status{"PROCESSANDO"}, false, "CRIADO"},
+		{"PROCESSANDO", []order.Status{"CRIADO", "PROCESSANDO"}, true, "PROCESSANDO"},
+		// Mesmo valor: nada muda no documento, mas o pedido foi assumido.
+		{"PROCESSANDO", []order.Status{"CRIADO", "PROCESSANDO"}, true, "PROCESSANDO"},
+		{"PROCESSADO", []order.Status{"PROCESSANDO"}, true, "PROCESSADO"},
+		{"PROCESSANDO", []order.Status{"CRIADO", "PROCESSANDO"}, false, "PROCESSADO"},
+	}
+	for i, step := range steps {
+		updated, err := store.UpdateStatus(t.Context(), o.ID, step.to, step.from...)
+		if err != nil || updated != step.updated {
+			t.Fatalf("step %d: UpdateStatus() = %v, %v; want %v", i, updated, err, step.updated)
+		}
+		if got := findOnly(t, db, "orders")["status"]; got != step.status {
+			t.Fatalf("step %d: status = %v, want %s", i, got, step.status)
+		}
+	}
+
+	if _, err := store.UpdateStatus(t.Context(), "missing", "PROCESSANDO", "CRIADO"); !errors.Is(err, order.ErrNotFound) {
+		t.Errorf("unknown order: error = %v, want %v", err, order.ErrNotFound)
+	}
+}
+
+func TestUpdateStatusReportsDatabaseFailure(t *testing.T) {
+	db := mongotest.NewDatabase(t)
+	if err := mongodb.Disconnect(t.Context(), db.Client()); err != nil {
+		t.Fatalf("Disconnect() error: %v", err)
+	}
+	_, err := mongodb.NewOrderStore(db).UpdateStatus(t.Context(), "o", "PROCESSANDO", "CRIADO")
+	if !errors.Is(err, mongo.ErrClientDisconnected) {
+		t.Errorf("UpdateStatus() = %v, want %v", err, mongo.ErrClientDisconnected)
+	}
+}
