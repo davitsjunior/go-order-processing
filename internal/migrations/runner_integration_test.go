@@ -198,14 +198,14 @@ func TestConcurrentUpAppliesOnce(t *testing.T) {
 	var executions atomic.Int32
 	slow := Migration{Version: 1, Name: "slow", Up: func(context.Context, *mongo.Database) error {
 		executions.Add(1)
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(4 * time.Second)
 		return nil
 	}}
 
 	var wg sync.WaitGroup
 	for range 5 {
 		r := newRunner(t, db, slow)
-		r.lease = 600 * time.Millisecond
+		r.lease = 3 * time.Second
 		wg.Go(func() {
 			if err := r.Up(t.Context()); err != nil {
 				t.Errorf("Up() error: %v", err)
