@@ -60,6 +60,8 @@ func start() (string, testcontainers.Container, error) {
 			"KAFKA_INTER_BROKER_LISTENER_NAME":       "EXTERNAL",
 			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR": "1",
 			"KAFKA_AUTO_CREATE_TOPICS_ENABLE":        "false",
+			// O padrão espera 3 s por outros membros antes de iniciar um grupo novo.
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS": "0",
 			"KAFKA_HEAP_OPTS":                        "-Xms256m -Xmx512m",
 		}),
 		testcontainers.WithWaitStrategy(wait.ForLog("Kafka Server started")),

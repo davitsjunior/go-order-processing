@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
@@ -19,7 +20,8 @@ const (
 	outboxCollection = "outbox"
 )
 
-// OrderStore grava pedidos no MongoDB. Implementa order.Store.
+// OrderStore grava e atualiza pedidos no MongoDB. Implementa order.Store e
+// order.StatusStore.
 type OrderStore struct {
 	db *mongo.Database
 }
@@ -104,4 +106,30 @@ func (s *OrderStore) inTransaction(ctx context.Context, fn func(ctx context.Cont
 		return fmt.Errorf("%w: %w", context.DeadlineExceeded, err)
 	}
 	return err
+}
+
+// UpdateStatus muda o estado em uma única operação atômica: a condição e a gravação não
+// podem ser separadas por outro processo. Implementa order.StatusStore.
+func (s *OrderStore) UpdateStatus(ctx context.Context, orderID string, to order.Status, from ...order.Status) (bool, error) {
+	orders := s.db.Collection(ordersCollection)
+	result, err := orders.UpdateOne(ctx,
+		bson.D{{Key: "order_id", Value: orderID}, {Key: "status", Value: bson.D{{Key: "$in", Value: from}}}},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: to}}}},
+	)
+	if err != nil {
+		return false, fmt.Errorf("update order status: %w", err)
+	}
+	if result.MatchedCount == 1 {
+		return true, nil
+	}
+
+	// Nada encontrado: o pedido está em outro estado ou não existe?
+	err = orders.FindOne(ctx, bson.D{{Key: "order_id", Value: orderID}}).Err()
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return false, order.ErrNotFound
+	}
+	if err != nil {
+		return false, fmt.Errorf("find order: %w", err)
+	}
+	return false, nil
 }

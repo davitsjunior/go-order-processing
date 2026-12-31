@@ -4,7 +4,7 @@
 MONGO_URI ?= mongodb://localhost:27017/?directConnection=true
 KAFKA_BROKERS ?= localhost:29092
 
-.PHONY: help run run-dispatcher build test test-integration lint migrate-up migrate-status up down logs
+.PHONY: help run run-dispatcher run-worker build test test-integration lint migrate-up migrate-status up down logs
 
 help: ## Lista os comandos disponíveis
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/'
@@ -14,6 +14,9 @@ run: ## Executa a API localmente
 
 run-dispatcher: ## Executa o Dispatcher localmente
 	MONGO_URI="$(MONGO_URI)" KAFKA_BROKERS="$(KAFKA_BROKERS)" go run ./cmd/dispatcher
+
+run-worker: ## Executa o Worker localmente
+	MONGO_URI="$(MONGO_URI)" KAFKA_BROKERS="$(KAFKA_BROKERS)" go run ./cmd/worker
 
 build: ## Compila os executáveis em bin/
 	go build -o bin/ ./cmd/...

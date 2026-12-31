@@ -44,6 +44,24 @@ services:
     mem_limit: 128m
     restart: on-failure
 
+  # Processa os pedidos. As instâncias dividem as partições do tópico entre si.
+  worker_service:
+    build:
+      context: .
+      args:
+        SERVICE: worker
+    environment:
+      MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      KAFKA_BROKERS: message_broker:9092
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      message_broker_init:
+        condition: service_completed_successfully
+    mem_limit: 128m
+    restart: on-failure
+
   mongodb:
     image: mongo:7.0.50
     # Transações exigem replica set, mesmo com um único nó.
