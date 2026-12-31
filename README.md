@@ -78,6 +78,11 @@ O `worker_service` recebe a mensagem, muda o pedido para `PROCESSANDO`, simula 2
 trabalho e o muda para `PROCESSADO`. A posição de leitura no Kafka só é confirmada depois
 disso: se o Worker cair no meio, o pedido é retomado.
 
+Cada vez que um Worker assume o pedido, o campo `attempts` aumenta, e só a tentativa mais
+recente pode concluí-lo. Assim, um Worker que travou e foi substituído não interfere. A
+garantia é de uma única conclusão, não de uma única execução: após uma queda, o trabalho
+se repete.
+
 | Situação | Comportamento |
 |---|---|
 | MongoDB fora do ar | A mesma mensagem é tentada até dar certo |
