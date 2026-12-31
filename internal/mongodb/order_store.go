@@ -21,7 +21,7 @@ const (
 )
 
 // OrderStore grava e atualiza pedidos no MongoDB. Implementa order.Store e
-// order.StatusStore.
+// order.ProcessingStore.
 type OrderStore struct {
 	db *mongo.Database
 }
@@ -108,28 +108,55 @@ func (s *OrderStore) inTransaction(ctx context.Context, fn func(ctx context.Cont
 	return err
 }
 
-// UpdateStatus muda o estado em uma única operação atômica: a condição e a gravação não
-// podem ser separadas por outro processo. Implementa order.StatusStore.
-func (s *OrderStore) UpdateStatus(ctx context.Context, orderID string, to order.Status, from ...order.Status) (bool, error) {
+// StartProcessing assume o pedido e soma 1 em attempts. Pedidos sem esse campo contam
+// como zero, por isso ele não precisou de migration.
+func (s *OrderStore) StartProcessing(ctx context.Context, orderID string) (int, bool, error) {
 	orders := s.db.Collection(ordersCollection)
-	result, err := orders.UpdateOne(ctx,
-		bson.D{{Key: "order_id", Value: orderID}, {Key: "status", Value: bson.D{{Key: "$in", Value: from}}}},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: to}}}},
-	)
-	if err != nil {
-		return false, fmt.Errorf("update order status: %w", err)
+	var doc struct {
+		Attempts int `bson:"attempts"`
 	}
-	if result.MatchedCount == 1 {
-		return true, nil
+	err := orders.FindOneAndUpdate(ctx,
+		bson.D{
+			{Key: "order_id", Value: orderID},
+			{Key: "status", Value: bson.D{{Key: "$in", Value: []order.Status{order.StatusCreated, order.StatusProcessing}}}},
+		},
+		bson.D{
+			{Key: "$set", Value: bson.D{{Key: "status", Value: order.StatusProcessing}}},
+			{Key: "$inc", Value: bson.D{{Key: "attempts", Value: 1}}},
+		},
+		options.FindOneAndUpdate().SetReturnDocument(options.After),
+	).Decode(&doc)
+	if err == nil {
+		return doc.Attempts, true, nil
+	}
+	if !errors.Is(err, mongo.ErrNoDocuments) {
+		return 0, false, fmt.Errorf("claim order: %w", err)
 	}
 
-	// Nada encontrado: o pedido está em outro estado ou não existe?
+	// Nada encontrado: o pedido já foi concluído ou não existe?
 	err = orders.FindOne(ctx, bson.D{{Key: "order_id", Value: orderID}}).Err()
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return false, order.ErrNotFound
+		return 0, false, order.ErrNotFound
 	}
 	if err != nil {
-		return false, fmt.Errorf("find order: %w", err)
+		return 0, false, fmt.Errorf("find order: %w", err)
 	}
-	return false, nil
+	return 0, false, nil
+}
+
+// FinishProcessing só conclui o pedido se attempt ainda for a tentativa atual. Um Worker
+// que travou e foi substituído não altera o trabalho de quem assumiu.
+func (s *OrderStore) FinishProcessing(ctx context.Context, orderID string, attempt int) (bool, error) {
+	result, err := s.db.Collection(ordersCollection).UpdateOne(ctx,
+		bson.D{
+			{Key: "order_id", Value: orderID},
+			{Key: "status", Value: order.StatusProcessing},
+			{Key: "attempts", Value: attempt},
+		},
+		bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: order.StatusProcessed}}}},
+	)
+	if err != nil {
+		return false, fmt.Errorf("finish order: %w", err)
+	}
+	return result.MatchedCount == 1, nil
 }

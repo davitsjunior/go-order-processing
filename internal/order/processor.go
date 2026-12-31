@@ -18,24 +18,30 @@ var (
 	// ErrUnprocessable indica uma mensagem que nunca poderá ser processada: repetir
 	// não resolve.
 	ErrUnprocessable = errors.New("unprocessable message")
+
+	errTakenOver = errors.New("order taken over by another worker")
 )
 
-// StatusStore é o que o processamento precisa da persistência.
-type StatusStore interface {
-	// UpdateStatus muda o estado para to somente se o atual estiver em from, em uma
-	// única operação. Retorna false se não estiver, e ErrNotFound se o pedido não
-	// existir.
-	UpdateStatus(ctx context.Context, orderID string, to Status, from ...Status) (bool, error)
+// ProcessingStore é o que o processamento precisa da persistência. Cada método é uma
+// única operação atômica: vários Workers podem disputar o mesmo pedido.
+type ProcessingStore interface {
+	// StartProcessing muda o pedido de CRIADO ou PROCESSANDO para PROCESSANDO e retorna
+	// o número desta tentativa, maior que o de todas as anteriores. Retorna false se o
+	// pedido já foi concluído, e ErrNotFound se ele não existir.
+	StartProcessing(ctx context.Context, orderID string) (attempt int, started bool, err error)
+	// FinishProcessing muda o pedido para PROCESSADO. Retorna false, sem alterá-lo, se
+	// attempt não for mais a tentativa atual.
+	FinishProcessing(ctx context.Context, orderID string, attempt int) (bool, error)
 }
 
 // Processor processa os pedidos recebidos do broker.
 type Processor struct {
-	store  StatusStore
+	store  ProcessingStore
 	logger *slog.Logger
 }
 
 // NewProcessor cria um Processor.
-func NewProcessor(store StatusStore, logger *slog.Logger) *Processor {
+func NewProcessor(store ProcessingStore, logger *slog.Logger) *Processor {
 	return &Processor{store: store, logger: logger}
 }
 
@@ -49,9 +55,9 @@ func (p *Processor) Handle(ctx context.Context, message []byte) error {
 	}
 	logger := p.logger.With("order_id", event.OrderID, "event_id", event.EventID)
 
-	// PROCESSANDO também é aceito: se um Worker cair no meio, a mensagem volta e o
-	// pedido precisa ser retomado.
-	started, err := p.store.UpdateStatus(ctx, event.OrderID, StatusProcessing, StatusCreated, StatusProcessing)
+	// Um pedido em PROCESSANDO é retomado: ou o Worker anterior caiu, ou perdeu a
+	// partição. Neste caso, o número da tentativa o impede de concluir.
+	attempt, started, err := p.store.StartProcessing(ctx, event.OrderID)
 	if errors.Is(err, ErrNotFound) {
 		return fmt.Errorf("%w: %w", ErrUnprocessable, err)
 	}
@@ -62,18 +68,23 @@ func (p *Processor) Handle(ctx context.Context, message []byte) error {
 		logger.Info("order already concluded, message ignored")
 		return nil
 	}
+	logger = logger.With("attempt", attempt)
+	if attempt > 1 {
+		logger.Warn("resuming interrupted order")
+	}
 
 	if err := work(ctx); err != nil {
 		return fmt.Errorf("process order: %w", err)
 	}
 
-	finished, err := p.store.UpdateStatus(ctx, event.OrderID, StatusProcessed, StatusProcessing)
+	finished, err := p.store.FinishProcessing(ctx, event.OrderID, attempt)
 	if err != nil {
 		return fmt.Errorf("finish processing: %w", err)
 	}
 	if !finished {
-		logger.Info("order concluded by another worker")
-		return nil
+		// Não é sucesso: quem assumiu ainda pode cair. A mensagem só pode ser confirmada
+		// quando o pedido estiver concluído, o que a nova tentativa verifica.
+		return errTakenOver
 	}
 	logger.Info("order processed")
 	return nil

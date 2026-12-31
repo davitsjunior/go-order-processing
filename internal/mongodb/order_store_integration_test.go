@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,49 +147,116 @@ func TestPing(t *testing.T) {
 	}
 }
 
-func TestUpdateStatus(t *testing.T) {
-	db := newMigratedDatabase(t)
+func createOrder(t *testing.T, db *mongo.Database) (*mongodb.OrderStore, string) {
+	t.Helper()
 	store := mongodb.NewOrderStore(db)
 	o, event := newOrder(t)
 	if err := store.Create(t.Context(), o, event); err != nil {
 		t.Fatalf("Create() error: %v", err)
 	}
+	return store, o.ID
+}
 
-	steps := []struct {
-		to      order.Status
-		from    []order.Status
-		updated bool
-		status  string
-	}{
-		{"PROCESSADO", []order.Status{"PROCESSANDO"}, false, "CRIADO"},
-		{"PROCESSANDO", []order.Status{"CRIADO", "PROCESSANDO"}, true, "PROCESSANDO"},
-		// Mesmo valor: nada muda no documento, mas o pedido foi assumido.
-		{"PROCESSANDO", []order.Status{"CRIADO", "PROCESSANDO"}, true, "PROCESSANDO"},
-		{"PROCESSADO", []order.Status{"PROCESSANDO"}, true, "PROCESSADO"},
-		{"PROCESSANDO", []order.Status{"CRIADO", "PROCESSANDO"}, false, "PROCESSADO"},
-	}
-	for i, step := range steps {
-		updated, err := store.UpdateStatus(t.Context(), o.ID, step.to, step.from...)
-		if err != nil || updated != step.updated {
-			t.Fatalf("step %d: UpdateStatus() = %v, %v; want %v", i, updated, err, step.updated)
-		}
-		if got := findOnly(t, db, "orders")["status"]; got != step.status {
-			t.Fatalf("step %d: status = %v, want %s", i, got, step.status)
-		}
-	}
-
-	if _, err := store.UpdateStatus(t.Context(), "missing", "PROCESSANDO", "CRIADO"); !errors.Is(err, order.ErrNotFound) {
-		t.Errorf("unknown order: error = %v, want %v", err, order.ErrNotFound)
+func assertStart(t *testing.T, store *mongodb.OrderStore, id string, wantAttempt int, wantStarted bool) {
+	t.Helper()
+	attempt, started, err := store.StartProcessing(t.Context(), id)
+	if err != nil || attempt != wantAttempt || started != wantStarted {
+		t.Fatalf("StartProcessing() = %d, %v, %v; want %d, %v", attempt, started, err, wantAttempt, wantStarted)
 	}
 }
 
-func TestUpdateStatusReportsDatabaseFailure(t *testing.T) {
+func assertFinish(t *testing.T, store *mongodb.OrderStore, id string, attempt int, want bool) {
+	t.Helper()
+	finished, err := store.FinishProcessing(t.Context(), id, attempt)
+	if err != nil || finished != want {
+		t.Fatalf("FinishProcessing(%d) = %v, %v; want %v", attempt, finished, err, want)
+	}
+}
+
+func assertOrder(t *testing.T, db *mongo.Database, status string, attempts int32) {
+	t.Helper()
+	got := findOnly(t, db, "orders")
+	if got["status"] != status || got["attempts"] != attempts {
+		t.Fatalf("order = %v, want status %s and %d attempts", got, status, attempts)
+	}
+}
+
+// Um pedido recém-criado não tem o campo attempts, como os gravados por versões anteriores.
+func TestOnlyCurrentAttemptFinishesOrder(t *testing.T) {
+	db := newMigratedDatabase(t)
+	store, id := createOrder(t, db)
+
+	assertFinish(t, store, id, 0, false) // ninguém assumiu ainda
+	assertStart(t, store, id, 1, true)
+	assertStart(t, store, id, 2, true) // outro Worker assume
+
+	assertFinish(t, store, id, 1, false)
+	assertOrder(t, db, "PROCESSANDO", 2)
+	assertFinish(t, store, id, 2, true)
+	assertOrder(t, db, "PROCESSADO", 2)
+
+	// Mensagem repetida: nada muda, nem a contagem.
+	assertStart(t, store, id, 0, false)
+	assertFinish(t, store, id, 2, false)
+	assertOrder(t, db, "PROCESSADO", 2)
+}
+
+func TestConcurrentWorkersFinishOnce(t *testing.T) {
+	const workers = 20
+	db := newMigratedDatabase(t)
+	store, id := createOrder(t, db)
+
+	attempts := make([]int, workers)
+	finished := make([]bool, workers)
+	var claimed, done sync.WaitGroup
+	claimed.Add(workers)
+	for i := range workers {
+		done.Go(func() {
+			attempt, started, err := store.StartProcessing(t.Context(), id)
+			if err != nil || !started {
+				t.Errorf("StartProcessing() = %v, %v; want true", started, err)
+			}
+			attempts[i] = attempt
+			claimed.Done()
+			claimed.Wait() // todos assumem antes de qualquer um tentar concluir
+			if finished[i], err = store.FinishProcessing(t.Context(), id, attempt); err != nil {
+				t.Errorf("FinishProcessing() error: %v", err)
+			}
+		})
+	}
+	done.Wait()
+
+	seen := map[int]bool{}
+	for i, attempt := range attempts {
+		seen[attempt] = true
+		if finished[i] != (attempt == workers) {
+			t.Errorf("attempt %d: finished = %v", attempt, finished[i])
+		}
+	}
+	if len(seen) != workers {
+		t.Errorf("attempts = %v, want %d distinct numbers", attempts, workers)
+	}
+	assertOrder(t, db, "PROCESSADO", workers)
+}
+
+func TestStartProcessingUnknownOrder(t *testing.T) {
+	store := mongodb.NewOrderStore(newMigratedDatabase(t))
+	if _, _, err := store.StartProcessing(t.Context(), "missing"); !errors.Is(err, order.ErrNotFound) {
+		t.Errorf("StartProcessing() error = %v, want %v", err, order.ErrNotFound)
+	}
+}
+
+func TestProcessingReportsDatabaseFailure(t *testing.T) {
 	db := mongotest.NewDatabase(t)
 	if err := mongodb.Disconnect(t.Context(), db.Client()); err != nil {
 		t.Fatalf("Disconnect() error: %v", err)
 	}
-	_, err := mongodb.NewOrderStore(db).UpdateStatus(t.Context(), "o", "PROCESSANDO", "CRIADO")
-	if !errors.Is(err, mongo.ErrClientDisconnected) {
-		t.Errorf("UpdateStatus() = %v, want %v", err, mongo.ErrClientDisconnected)
+	store := mongodb.NewOrderStore(db)
+	_, _, startErr := store.StartProcessing(t.Context(), "o")
+	_, finishErr := store.FinishProcessing(t.Context(), "o", 1)
+	for _, err := range []error{startErr, finishErr} {
+		if !errors.Is(err, mongo.ErrClientDisconnected) {
+			t.Errorf("error = %v, want %v", err, mongo.ErrClientDisconnected)
+		}
 	}
 }

@@ -11,54 +11,74 @@ import (
 	"time"
 )
 
-// fakeStatusStore guarda um pedido em memória. Before é chamada antes de cada mudança e
-// pode simular uma falha ou outro Worker agindo ao mesmo tempo.
-type fakeStatusStore struct {
-	id      string
-	status  Status
-	history []Status
-	before  func(to Status) error
+// fakeProcessingStore guarda um pedido em memória. Before é chamada antes de cada mudança e pode
+// simular uma falha ou outro Worker agindo ao mesmo tempo.
+type fakeProcessingStore struct {
+	id       string
+	status   Status
+	attempts int
+	history  []Status
+	before   func(to Status) error
 }
 
-func (s *fakeStatusStore) UpdateStatus(_ context.Context, id string, to Status, from ...Status) (bool, error) {
+func (s *fakeProcessingStore) StartProcessing(_ context.Context, id string) (int, bool, error) {
 	if s.before != nil {
-		if err := s.before(to); err != nil {
-			return false, err
+		if err := s.before(StatusProcessing); err != nil {
+			return 0, false, err
 		}
 	}
 	if id != s.id {
-		return false, ErrNotFound
+		return 0, false, ErrNotFound
 	}
-	if !slices.Contains(from, s.status) {
+	if s.status != StatusCreated && s.status != StatusProcessing {
+		return 0, false, nil
+	}
+	s.attempts++
+	s.set(StatusProcessing)
+	return s.attempts, true, nil
+}
+
+func (s *fakeProcessingStore) FinishProcessing(_ context.Context, _ string, attempt int) (bool, error) {
+	if s.before != nil {
+		if err := s.before(StatusProcessed); err != nil {
+			return false, err
+		}
+	}
+	if s.status != StatusProcessing || attempt != s.attempts {
 		return false, nil
 	}
-	s.status = to
-	s.history = append(s.history, to)
+	s.set(StatusProcessed)
 	return true, nil
+}
+
+func (s *fakeProcessingStore) set(status Status) {
+	s.status = status
+	s.history = append(s.history, status)
 }
 
 const validMessage = `{"event_id":"e","order_id":"o","status":"PROCESSANDO","created_at":"2026-12-30T12:00:00Z"}`
 
-func handle(ctx context.Context, store *fakeStatusStore, message string) error {
+func handle(ctx context.Context, store *fakeProcessingStore, message string) error {
 	return NewProcessor(store, slog.New(slog.DiscardHandler)).Handle(ctx, []byte(message))
 }
 
 func TestHandle(t *testing.T) {
 	tests := []struct {
-		name    string
-		initial Status
-		history []Status
-		elapsed time.Duration
+		name     string
+		initial  Status
+		attempts int
+		history  []Status
+		elapsed  time.Duration
 	}{
-		{"new order", StatusCreated, []Status{StatusProcessing, StatusProcessed}, 2 * time.Second},
-		{"interrupted order is resumed", StatusProcessing, []Status{StatusProcessing, StatusProcessed}, 2 * time.Second},
-		{"processed order is not repeated", StatusProcessed, nil, 0},
-		{"failed order is not repeated", StatusFailed, nil, 0},
+		{"new order", StatusCreated, 0, []Status{StatusProcessing, StatusProcessed}, 2 * time.Second},
+		{"interrupted order is resumed", StatusProcessing, 1, []Status{StatusProcessing, StatusProcessed}, 2 * time.Second},
+		{"processed order is not repeated", StatusProcessed, 1, nil, 0},
+		{"failed order is not repeated", StatusFailed, 1, nil, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				store := &fakeStatusStore{id: "o", status: tc.initial}
+				store := &fakeProcessingStore{id: "o", status: tc.initial, attempts: tc.attempts}
 				start := time.Now()
 				if err := handle(t.Context(), store, validMessage); err != nil {
 					t.Fatalf("Handle() error: %v", err)
@@ -83,7 +103,7 @@ func TestHandleRejectsUnprocessableMessages(t *testing.T) {
 		"unknown order":     `{"order_id":"other","status":"PROCESSANDO"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			store := &fakeStatusStore{id: "o", status: StatusCreated}
+			store := &fakeProcessingStore{id: "o", status: StatusCreated}
 			if err := handle(t.Context(), store, message); !errors.Is(err, ErrUnprocessable) {
 				t.Errorf("Handle() = %v, want %v", err, ErrUnprocessable)
 			}
@@ -99,7 +119,7 @@ func TestHandleReturnsTemporaryStoreErrors(t *testing.T) {
 	for _, step := range []Status{StatusProcessing, StatusProcessed} {
 		t.Run(string(step), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				store := &fakeStatusStore{id: "o", status: StatusCreated, before: func(to Status) error {
+				store := &fakeProcessingStore{id: "o", status: StatusCreated, before: func(to Status) error {
 					if to == step {
 						return errDown
 					}
@@ -114,20 +134,28 @@ func TestHandleReturnsTemporaryStoreErrors(t *testing.T) {
 	}
 }
 
-func TestHandleAcceptsConclusionByAnotherWorker(t *testing.T) {
+// Enquanto este Worker trabalha, outro assume o pedido. A mensagem não pode ser dada como
+// concluída antes do pedido, pois o outro ainda pode cair.
+func TestHandleKeepsMessageUntilOrderIsConcluded(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		store := &fakeStatusStore{id: "o", status: StatusCreated}
+		store := &fakeProcessingStore{id: "o", status: StatusCreated}
 		store.before = func(to Status) error {
 			if to == StatusProcessed {
-				store.status = StatusProcessed // o outro Worker termina primeiro
+				store.attempts++
 			}
 			return nil
 		}
-		if err := handle(t.Context(), store, validMessage); err != nil {
-			t.Fatalf("Handle() error: %v", err)
+		err := handle(t.Context(), store, validMessage)
+		if !errors.Is(err, errTakenOver) || errors.Is(err, ErrUnprocessable) {
+			t.Fatalf("Handle() = %v, want a temporary %v", err, errTakenOver)
 		}
-		if want := []Status{StatusProcessing}; !slices.Equal(store.history, want) {
-			t.Errorf("status changes = %v, want %v", store.history, want)
+		if store.status != StatusProcessing {
+			t.Fatalf("status = %s, want it unchanged", store.status)
+		}
+
+		store.status = StatusProcessed // o outro Worker termina
+		if err := handle(t.Context(), store, validMessage); err != nil {
+			t.Errorf("Handle() after conclusion = %v, want nil", err)
 		}
 	})
 }
@@ -136,7 +164,7 @@ func TestHandleRespectsDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		store := &fakeStatusStore{id: "o", status: StatusCreated}
+		store := &fakeProcessingStore{id: "o", status: StatusCreated}
 		if err := handle(ctx, store, validMessage); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("Handle() = %v, want %v", err, context.DeadlineExceeded)
 		}
