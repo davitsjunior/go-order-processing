@@ -1,0 +1,177 @@
+openapi: 3.0.3
+info:
+  title: go-order-processing
+  version: 1.0.0
+  description: Registra pedidos, processados depois em segundo plano.
+servers:
+  - url: http://localhost:8080
+    description: Ambiente do Docker Compose
+security: [] # a API não tem autenticação
+tags:
+  - name: Pedidos
+  - name: Saúde
+paths:
+  /orders:
+    post:
+      tags: [Pedidos]
+      operationId: createOrder
+      summary: Cria um pedido
+      description: |
+        O 201 significa que o pedido e o evento que pede seu processamento foram gravados
+        juntos. O processamento acontece depois.
+
+        Repetir a chamada pode criar outro pedido, inclusive após um 503: o primeiro pode já
+        ter sido gravado.
+      requestBody:
+        required: true
+        description: Até 16 KiB.
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateOrderRequest"
+            example: { product: Teclado, quantity: 2 }
+      responses:
+        "201":
+          description: Pedido criado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreateOrderResponse"
+              example: { order_id: 01a2c77f-502b-766b-9aed-a76584b46e1c }
+        "400":
+          description: JSON malformado, tipo errado ou campo desconhecido
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error:
+                  code: invalid_json
+                  message: body must be a JSON object with only product (string) and quantity (integer)
+        "413":
+          description: Corpo acima de 16 KiB
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: { code: body_too_large, message: request body is too large }
+        "422":
+          description: Valor fora das regras. `fields` lista todos os campos inválidos
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error:
+                  code: validation_failed
+                  message: order is invalid
+                  fields:
+                    - { field: product, message: is required }
+        "500":
+          description: Falha inesperada
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: { code: internal_error, message: internal server error }
+        "503":
+          description: O banco não respondeu a tempo
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: { code: unavailable, message: service is temporarily unavailable }
+  /health/live:
+    get:
+      tags: [Saúde]
+      operationId: getLiveness
+      summary: Informa se o processo está vivo
+      description: Não verifica o banco.
+      responses:
+        "200":
+          description: Processo vivo
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example: { status: ok }
+  /health/ready:
+    get:
+      tags: [Saúde]
+      operationId: getReadiness
+      summary: Informa se a API consegue atender pedidos
+      responses:
+        "200":
+          description: O MongoDB está respondendo
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example: { status: ok }
+        "503":
+          description: O MongoDB não está respondendo
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example: { status: unavailable }
+components:
+  schemas:
+    CreateOrderRequest:
+      type: object
+      required: [product, quantity]
+      additionalProperties: false
+      properties:
+        product:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Espaços no início e no fim são removidos antes da validação.
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 10000
+    CreateOrderResponse:
+      type: object
+      required: [order_id]
+      properties:
+        order_id:
+          type: string
+          format: uuid
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Estável, para ser lido por programas.
+              enum: [invalid_json, body_too_large, validation_failed, unavailable, internal_error]
+            message:
+              type: string
+              description: Para pessoas; pode mudar.
+            fields:
+              type: array
+              description: Presente apenas em `validation_failed`.
+              items:
+                type: object
+                required: [field, message]
+                properties:
+                  field:
+                    type: string
+                    enum: [product, quantity]
+                  message:
+                    type: string
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, unavailable]

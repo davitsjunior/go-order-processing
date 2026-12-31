@@ -5,8 +5,7 @@ FROM golang:1.27.5-alpine AS build
 WORKDIR /src
 
 # go.mod antes do código: as dependências só são baixadas de novo se ele mudar.
-# O curinga torna go.sum opcional, pois ainda não há dependências externas.
-COPY go.mod go.sum* ./
+COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
