@@ -117,6 +117,22 @@ func CreateTopic(t *testing.T, broker, topic string, configs map[string]string) 
 	}
 }
 
+// DeleteTopic apaga um tópico do Kafka compartilhado.
+func DeleteTopic(t *testing.T, topic string) {
+	t.Helper()
+	reqTopic := kmsg.NewDeleteTopicsRequestTopic()
+	reqTopic.Topic = &topic
+	req := kmsg.NewPtrDeleteTopicsRequest()
+	req.TopicNames, req.Topics = []string{topic}, append(req.Topics, reqTopic)
+	resp, err := req.RequestWith(t.Context(), newClient(t, Broker(t)))
+	if err != nil {
+		t.Fatalf("delete topic: %v", err)
+	}
+	if err := kerr.ErrorForCode(resp.Topics[0].ErrorCode); err != nil {
+		t.Fatalf("delete topic: %v", err)
+	}
+}
+
 // Consume lê do início do tópico, no Kafka compartilhado, até receber n mensagens.
 func Consume(t *testing.T, topic string, n int) []*kgo.Record {
 	t.Helper()

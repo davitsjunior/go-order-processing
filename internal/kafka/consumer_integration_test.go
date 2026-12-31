@@ -4,15 +4,20 @@ package kafka
 
 import (
 	"context"
-	"crypto/rand"
+	cryptorand "crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/davitsjunior/go-order-processing/internal/kafkatest"
 	"github.com/davitsjunior/go-order-processing/internal/order"
@@ -39,9 +44,15 @@ func (r *recorder) all() []string {
 
 func newTopic(t *testing.T) string {
 	t.Helper()
-	topic := "consumer-" + rand.Text()
+	topic := "consumer-" + cryptorand.Text()
 	kafkatest.CreateTopic(t, kafkatest.Broker(t), topic, nil)
 	return topic
+}
+
+func createDeadLetterTopic(t *testing.T, topic string) {
+	t.Helper()
+	kafkatest.CreateTopic(t, kafkatest.Broker(t), DeadLetterTopic(topic),
+		map[string]string{"max.message.bytes": strconv.Itoa(deadLetterMaxBytes)})
 }
 
 // startConsumer retorna uma função que encerra o consumidor e espera ele terminar.
@@ -120,9 +131,10 @@ func TestConsumerContinuesFromCommittedOffset(t *testing.T) {
 	}
 }
 
-func TestConsumerRetriesTemporaryAndDiscardsUnprocessable(t *testing.T) {
+func TestConsumerRetriesTemporaryAndRejectsUnprocessable(t *testing.T) {
 	t.Parallel()
 	topic := newTopic(t)
+	createDeadLetterTopic(t, topic)
 	publish(t, topic, numbered("a", 3)...)
 
 	var attempts, done recorder
@@ -130,7 +142,7 @@ func TestConsumerRetriesTemporaryAndDiscardsUnprocessable(t *testing.T) {
 		attempts.add(string(m))
 		switch {
 		case string(m) == "a0":
-			return order.ErrUnprocessable
+			return fmt.Errorf("%w: bad", order.ErrUnprocessable)
 		case string(m) == "a1" && len(attempts.all()) < 4:
 			return errors.New("temporary")
 		}
@@ -141,6 +153,104 @@ func TestConsumerRetriesTemporaryAndDiscardsUnprocessable(t *testing.T) {
 	waitFor(t, "last message", func() bool { return slices.Contains(done.all(), "a2") })
 	if want := []string{"a0", "a1", "a1", "a1", "a2"}; !slices.Equal(attempts.all(), want) {
 		t.Errorf("attempts = %v, want %v", attempts.all(), want)
+	}
+
+	got := kafkatest.Consume(t, DeadLetterTopic(topic), 1)
+	if len(got) != 1 || string(got[0].Key) != "a" || string(got[0].Value) != "a0" {
+		t.Fatalf("dead letters = %v, want only a0", got)
+	}
+	original := kafkatest.Consume(t, topic, 3)[0]
+	want := map[string]string{
+		"dlq.reason":             "unprocessable message: bad",
+		"dlq.original_topic":     topic,
+		"dlq.original_partition": strconv.Itoa(int(original.Partition)),
+		"dlq.original_offset":    "0",
+	}
+	if headers := headersOf(got[0]); !maps.Equal(headers, want) {
+		t.Errorf("headers = %v, want %v", headers, want)
+	}
+}
+
+func headersOf(r *kgo.Record) map[string]string {
+	headers := map[string]string{}
+	for _, h := range r.Headers {
+		headers[h.Key] = string(h.Value)
+	}
+	return headers
+}
+
+// A maior mensagem aceita pelo tópico original, com um motivo igualmente grande, também
+// precisa caber na DLQ: senão, pararia a partição para sempre.
+func TestConsumerSendsLargestMessageToDeadLetter(t *testing.T) {
+	t.Parallel()
+	topic := newTopic(t)
+	createDeadLetterTopic(t, topic)
+	random := make([]byte, 499_900) // incompressível o bastante para ocupar quase 1 MB
+	_, _ = cryptorand.Read(random)
+	large := hex.EncodeToString(random)
+	publish(t, topic, outbox.Event{Key: "a", Payload: large})
+
+	startConsumer(t, topic, func(_ context.Context, m []byte) error {
+		return fmt.Errorf("%w: é%s", order.ErrUnprocessable, m)
+	})
+	got := kafkatest.Consume(t, DeadLetterTopic(topic), 1)[0]
+	if string(got.Value) != large {
+		t.Errorf("value has %d bytes, want the original %d", len(got.Value), len(large))
+	}
+	if n := len(headersOf(got)["dlq.reason"]); n == 0 || n > maxReasonBytes {
+		t.Errorf("reason has %d bytes, want 1 to %d", n, maxReasonBytes)
+	}
+}
+
+// O cliente guarda o identificador do tópico, que muda quando ele é recriado.
+func TestConsumerUsesRecreatedDeadLetterTopic(t *testing.T) {
+	t.Parallel()
+	topic := newTopic(t)
+	createDeadLetterTopic(t, topic)
+	publish(t, topic, outbox.Event{Key: "a", Payload: "before"})
+	startConsumer(t, topic, func(context.Context, []byte) error { return order.ErrUnprocessable })
+	kafkatest.Consume(t, DeadLetterTopic(topic), 1)
+
+	kafkatest.DeleteTopic(t, DeadLetterTopic(topic))
+	time.Sleep(500 * time.Millisecond) // o Kafka conclui a exclusão em segundo plano
+	createDeadLetterTopic(t, topic)
+	publish(t, topic, outbox.Event{Key: "a", Payload: "after"})
+
+	if got := kafkatest.Consume(t, DeadLetterTopic(topic), 1); string(got[0].Value) != "after" {
+		t.Errorf("dead letter = %q, want after", got[0].Value)
+	}
+}
+
+// Sem a DLQ, a mensagem não pode ser confirmada, nem ser processada de novo.
+func TestConsumerWaitsForDeadLetterTopic(t *testing.T) {
+	t.Parallel()
+	topic := newTopic(t)
+	publish(t, topic, numbered("a", 2)...)
+	var handled recorder
+	handle := func(_ context.Context, m []byte) error {
+		handled.add(string(m))
+		if string(m) == "a0" {
+			return order.ErrUnprocessable
+		}
+		return nil
+	}
+
+	stop := startConsumer(t, topic, handle)
+	waitFor(t, "rejection", func() bool { return len(handled.all()) > 0 })
+	time.Sleep(handleTimeout + 2*minRetryDelay) // o primeiro envio falha e o segundo começa
+	stop()
+	if want := []string{"a0"}; !slices.Equal(handled.all(), want) {
+		t.Fatalf("handled = %v, want %v", handled.all(), want)
+	}
+
+	createDeadLetterTopic(t, topic)
+	startConsumer(t, topic, handle)
+	waitFor(t, "next message", func() bool { return slices.Contains(handled.all(), "a1") })
+	if want := []string{"a0", "a0", "a1"}; !slices.Equal(handled.all(), want) {
+		t.Errorf("handled = %v, want %v", handled.all(), want)
+	}
+	if got := kafkatest.Consume(t, DeadLetterTopic(topic), 1); string(got[0].Value) != "a0" {
+		t.Errorf("dead letter = %s, want a0", got[0].Value)
 	}
 }
 
