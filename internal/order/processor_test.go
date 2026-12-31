@@ -17,25 +17,40 @@ type fakeProcessingStore struct {
 	id       string
 	status   Status
 	attempts int
+	failure  Failure
 	history  []Status
 	before   func(to Status) error
 }
 
-func (s *fakeProcessingStore) StartProcessing(_ context.Context, id string) (int, bool, error) {
+func (s *fakeProcessingStore) StartProcessing(_ context.Context, id string) (Claim, error) {
 	if s.before != nil {
 		if err := s.before(StatusProcessing); err != nil {
-			return 0, false, err
+			return Claim{}, err
 		}
 	}
 	if id != s.id {
-		return 0, false, ErrNotFound
+		return Claim{}, ErrNotFound
 	}
 	if s.status != StatusCreated && s.status != StatusProcessing {
-		return 0, false, nil
+		return Claim{Status: s.status}, nil
 	}
 	s.attempts++
 	s.set(StatusProcessing)
-	return s.attempts, true, nil
+	return Claim{Attempt: s.attempts, Failures: s.failure.Failures, Status: s.status}, nil
+}
+
+func (s *fakeProcessingStore) RecordFailure(_ context.Context, _ string, attempt int, f Failure) (bool, error) {
+	if s.before != nil {
+		if err := s.before(StatusFailed); err != nil {
+			return false, err
+		}
+	}
+	if s.status != StatusProcessing || attempt != s.attempts {
+		return false, nil
+	}
+	s.failure = f
+	s.set(f.Status)
+	return true, nil
 }
 
 func (s *fakeProcessingStore) FinishProcessing(_ context.Context, _ string, attempt int) (bool, error) {
@@ -73,7 +88,6 @@ func TestHandle(t *testing.T) {
 		{"new order", StatusCreated, 0, []Status{StatusProcessing, StatusProcessed}, 2 * time.Second},
 		{"interrupted order is resumed", StatusProcessing, 1, []Status{StatusProcessing, StatusProcessed}, 2 * time.Second},
 		{"processed order is not repeated", StatusProcessed, 1, nil, 0},
-		{"failed order is not repeated", StatusFailed, 1, nil, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,6 +123,92 @@ func TestHandleRejectsUnprocessableMessages(t *testing.T) {
 			}
 			if store.history != nil {
 				t.Errorf("status changes = %v, want none", store.history)
+			}
+		})
+	}
+}
+
+var errWork = errors.New("work failed")
+
+// failingProcessor falha nas primeiras n execuções do trabalho.
+func failingProcessor(store *fakeProcessingStore, n int) *Processor {
+	p := NewProcessor(store, slog.New(slog.DiscardHandler))
+	p.work = func(context.Context) error {
+		if n > 0 {
+			n--
+			return errWork
+		}
+		return nil
+	}
+	return p
+}
+
+func TestHandleFailsOrderAfterThreeFailures(t *testing.T) {
+	// 50 tentativas interrompidas por quedas não contam como falhas do pedido.
+	store := &fakeProcessingStore{id: "o", status: StatusProcessing, attempts: 50}
+
+	for failures := 1; failures <= 2; failures++ {
+		// Um Processor novo a cada vez: a contagem sobrevive ao reinício do Worker.
+		err := failingProcessor(store, 1).Handle(t.Context(), []byte(validMessage))
+		if !errors.Is(err, errWork) || errors.Is(err, ErrUnprocessable) {
+			t.Fatalf("failure %d: Handle() = %v, want a temporary %v", failures, err, errWork)
+		}
+		if want := (Failure{failures, StatusProcessing, "work failed"}); store.failure != want {
+			t.Fatalf("failure = %+v, want %+v", store.failure, want)
+		}
+	}
+
+	err := failingProcessor(store, 1).Handle(t.Context(), []byte(validMessage))
+	if !errors.Is(err, errWork) || !errors.Is(err, ErrUnprocessable) {
+		t.Errorf("last failure: Handle() = %v, want a definitive %v", err, errWork)
+	}
+	if want := (Failure{3, StatusFailed, "work failed"}); store.failure != want {
+		t.Errorf("failure = %+v, want %+v", store.failure, want)
+	}
+
+	// Se o Worker cair antes da DLQ, a mensagem volta e precisa ser rejeitada de novo.
+	store.history = nil
+	if err := handle(t.Context(), store, validMessage); !errors.Is(err, ErrUnprocessable) || store.history != nil {
+		t.Errorf("redelivery: Handle() = %v with changes %v, want %v and none", err, store.history, ErrUnprocessable)
+	}
+}
+
+func TestHandleRecoversFromTemporaryFailure(t *testing.T) {
+	store := &fakeProcessingStore{id: "o", status: StatusCreated}
+	p := failingProcessor(store, 2)
+	for range 2 {
+		if err := p.Handle(t.Context(), []byte(validMessage)); !errors.Is(err, errWork) {
+			t.Fatalf("Handle() = %v, want %v", err, errWork)
+		}
+	}
+	if err := p.Handle(t.Context(), []byte(validMessage)); err != nil || store.status != StatusProcessed {
+		t.Errorf("Handle() = %v with status %s, want nil and %s", err, store.status, StatusProcessed)
+	}
+}
+
+func TestHandleKeepsMessageWhenFailureIsNotRecorded(t *testing.T) {
+	errDown := errors.New("database down")
+	for name, tc := range map[string]struct {
+		before func(*fakeProcessingStore) error
+		want   error
+	}{
+		"database down": {func(*fakeProcessingStore) error { return errDown }, errDown},
+		"taken over":    {func(s *fakeProcessingStore) error { s.attempts++; return nil }, errTakenOver},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := &fakeProcessingStore{id: "o", status: StatusCreated, failure: Failure{Failures: 2}}
+			store.before = func(to Status) error {
+				if to == StatusFailed {
+					return tc.before(store)
+				}
+				return nil
+			}
+			err := failingProcessor(store, 1).Handle(t.Context(), []byte(validMessage))
+			if !errors.Is(err, tc.want) || errors.Is(err, ErrUnprocessable) {
+				t.Errorf("Handle() = %v, want a temporary %v", err, tc.want)
+			}
+			if store.status != StatusProcessing {
+				t.Errorf("status = %s, want %s", store.status, StatusProcessing)
 			}
 		})
 	}
@@ -170,6 +270,9 @@ func TestHandleRespectsDeadline(t *testing.T) {
 		}
 		if store.status != StatusProcessing {
 			t.Errorf("status = %s, want %s", store.status, StatusProcessing)
+		}
+		if store.failure.Failures != 0 {
+			t.Errorf("failures = %d, want the deadline not to count", store.failure.Failures)
 		}
 	})
 }

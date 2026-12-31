@@ -174,9 +174,20 @@ services:
         condition: service_healthy
     environment:
       KAFKA_HEAP_OPTS: -Xmx128m
-    entrypoint: ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "message_broker:9092"]
-    # A chave é o order_id: as partições permitem até 6 Workers em paralelo.
-    command: ["--create", "--if-not-exists", "--topic", "orders.created.v1", "--partitions", "6", "--replication-factor", "1"]
+    entrypoint: ["/bin/bash", "-ec"]
+    # orders.created.v1: a chave é o order_id, e as 6 partições permitem até 6 Workers em
+    # paralelo.
+    # orders.created.v1.dlq: mensagens que o Worker desistiu de processar, por 30 dias. O
+    # limite de tamanho (2 MiB) comporta uma mensagem máxima mais os cabeçalhos.
+    command:
+      - |
+        create() {
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server message_broker:9092 \
+            --create --if-not-exists --replication-factor 1 "$$@"
+        }
+        create --topic orders.created.v1 --partitions 6
+        create --topic orders.created.v1.dlq --partitions 1 \
+          --config retention.ms=2592000000 --config max.message.bytes=2097152
     volumes:
       - type: tmpfs
         target: /etc/kafka/secrets

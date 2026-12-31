@@ -157,11 +157,10 @@ func createOrder(t *testing.T, db *mongo.Database) (*mongodb.OrderStore, string)
 	return store, o.ID
 }
 
-func assertStart(t *testing.T, store *mongodb.OrderStore, id string, wantAttempt int, wantStarted bool) {
+func assertStart(t *testing.T, store *mongodb.OrderStore, id string, want order.Claim) {
 	t.Helper()
-	attempt, started, err := store.StartProcessing(t.Context(), id)
-	if err != nil || attempt != wantAttempt || started != wantStarted {
-		t.Fatalf("StartProcessing() = %d, %v, %v; want %d, %v", attempt, started, err, wantAttempt, wantStarted)
+	if got, err := store.StartProcessing(t.Context(), id); err != nil || got != want {
+		t.Fatalf("StartProcessing() = %+v, %v; want %+v", got, err, want)
 	}
 }
 
@@ -187,8 +186,8 @@ func TestOnlyCurrentAttemptFinishesOrder(t *testing.T) {
 	store, id := createOrder(t, db)
 
 	assertFinish(t, store, id, 0, false) // ninguém assumiu ainda
-	assertStart(t, store, id, 1, true)
-	assertStart(t, store, id, 2, true) // outro Worker assume
+	assertStart(t, store, id, order.Claim{Attempt: 1, Status: order.StatusProcessing})
+	assertStart(t, store, id, order.Claim{Attempt: 2, Status: order.StatusProcessing}) // outro Worker assume
 
 	assertFinish(t, store, id, 1, false)
 	assertOrder(t, db, "PROCESSANDO", 2)
@@ -196,9 +195,39 @@ func TestOnlyCurrentAttemptFinishesOrder(t *testing.T) {
 	assertOrder(t, db, "PROCESSADO", 2)
 
 	// Mensagem repetida: nada muda, nem a contagem.
-	assertStart(t, store, id, 0, false)
+	assertStart(t, store, id, order.Claim{Status: order.StatusProcessed})
 	assertFinish(t, store, id, 2, false)
 	assertOrder(t, db, "PROCESSADO", 2)
+}
+
+func TestRecordFailure(t *testing.T) {
+	db := newMigratedDatabase(t)
+	store, id := createOrder(t, db)
+	record := func(attempt int, f order.Failure, want bool) {
+		t.Helper()
+		if recorded, err := store.RecordFailure(t.Context(), id, attempt, f); err != nil || recorded != want {
+			t.Fatalf("RecordFailure(%d) = %v, %v; want %v", attempt, recorded, err, want)
+		}
+	}
+
+	assertStart(t, store, id, order.Claim{Attempt: 1, Status: order.StatusProcessing})
+	record(1, order.Failure{Failures: 1, Status: order.StatusProcessing, Reason: "first"}, true)
+	assertStart(t, store, id, order.Claim{Attempt: 2, Failures: 1, Status: order.StatusProcessing})
+
+	// Um Worker substituído não reprova o pedido de quem assumiu.
+	record(1, order.Failure{Failures: 3, Status: order.StatusFailed, Reason: "stale"}, false)
+	assertOrder(t, db, "PROCESSANDO", 2)
+
+	record(2, order.Failure{Failures: 2, Status: order.StatusFailed, Reason: "last"}, true)
+	assertOrder(t, db, "FALHOU", 2)
+	if got := findOnly(t, db, "orders"); got["failures"] != int32(2) || got["last_error"] != "last" {
+		t.Errorf("order = %v, want 2 failures and the last reason", got)
+	}
+
+	// FALHOU é final: não é retomado nem concluído.
+	assertStart(t, store, id, order.Claim{Failures: 2, Status: order.StatusFailed})
+	assertFinish(t, store, id, 2, false)
+	assertOrder(t, db, "FALHOU", 2)
 }
 
 func TestConcurrentWorkersFinishOnce(t *testing.T) {
@@ -212,14 +241,14 @@ func TestConcurrentWorkersFinishOnce(t *testing.T) {
 	claimed.Add(workers)
 	for i := range workers {
 		done.Go(func() {
-			attempt, started, err := store.StartProcessing(t.Context(), id)
-			if err != nil || !started {
-				t.Errorf("StartProcessing() = %v, %v; want true", started, err)
+			claim, err := store.StartProcessing(t.Context(), id)
+			if err != nil {
+				t.Errorf("StartProcessing() error: %v", err)
 			}
-			attempts[i] = attempt
+			attempts[i] = claim.Attempt
 			claimed.Done()
 			claimed.Wait() // todos assumem antes de qualquer um tentar concluir
-			if finished[i], err = store.FinishProcessing(t.Context(), id, attempt); err != nil {
+			if finished[i], err = store.FinishProcessing(t.Context(), id, claim.Attempt); err != nil {
 				t.Errorf("FinishProcessing() error: %v", err)
 			}
 		})
@@ -241,7 +270,7 @@ func TestConcurrentWorkersFinishOnce(t *testing.T) {
 
 func TestStartProcessingUnknownOrder(t *testing.T) {
 	store := mongodb.NewOrderStore(newMigratedDatabase(t))
-	if _, _, err := store.StartProcessing(t.Context(), "missing"); !errors.Is(err, order.ErrNotFound) {
+	if _, err := store.StartProcessing(t.Context(), "missing"); !errors.Is(err, order.ErrNotFound) {
 		t.Errorf("StartProcessing() error = %v, want %v", err, order.ErrNotFound)
 	}
 }
@@ -252,9 +281,10 @@ func TestProcessingReportsDatabaseFailure(t *testing.T) {
 		t.Fatalf("Disconnect() error: %v", err)
 	}
 	store := mongodb.NewOrderStore(db)
-	_, _, startErr := store.StartProcessing(t.Context(), "o")
+	_, startErr := store.StartProcessing(t.Context(), "o")
 	_, finishErr := store.FinishProcessing(t.Context(), "o", 1)
-	for _, err := range []error{startErr, finishErr} {
+	_, failureErr := store.RecordFailure(t.Context(), "o", 1, order.Failure{})
+	for _, err := range []error{startErr, finishErr, failureErr} {
 		if !errors.Is(err, mongo.ErrClientDisconnected) {
 			t.Errorf("error = %v, want %v", err, mongo.ErrClientDisconnected)
 		}

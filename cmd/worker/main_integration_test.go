@@ -23,7 +23,7 @@ import (
 	"github.com/davitsjunior/go-order-processing/internal/outbox"
 )
 
-// Percorre o fluxo inteiro e envia o SIGTERM no meio do processamento: o pedido precisa
+// Percorre o fluxo inteiro, com uma mensagem inválida antes, e envia o SIGTERM no meio do processamento: o pedido precisa
 // ser concluído antes de o Worker encerrar.
 func TestRunProcessesOrderAndFinishesItOnSIGTERM(t *testing.T) {
 	db := mongotest.NewDatabase(t)
@@ -36,7 +36,12 @@ func TestRunProcessesOrderAndFinishesItOnSIGTERM(t *testing.T) {
 		t.Fatalf("Up() error: %v", err)
 	}
 	kafkatest.CreateTopic(t, kafkatest.Broker(t), kafka.TopicOrdersCreated, nil)
-	startDispatcher(t, db, logger)
+	kafkatest.CreateTopic(t, kafkatest.Broker(t), kafka.DeadLetterTopic(kafka.TopicOrdersCreated), nil)
+	producer := newProducer(t)
+	if err := producer.Publish(t.Context(), []outbox.Event{{Key: "k", Payload: "{"}})[0]; err != nil {
+		t.Fatalf("Publish() error: %v", err)
+	}
+	startDispatcher(t, db, producer, logger)
 
 	result := make(chan error, 1)
 	go func() { result <- run(t.Context(), env(t, db), io.Discard) }()
@@ -66,6 +71,9 @@ func TestRunProcessesOrderAndFinishesItOnSIGTERM(t *testing.T) {
 	if got := status(t, db, o.ID); got != order.StatusProcessed {
 		t.Errorf("status = %s, want %s", got, order.StatusProcessed)
 	}
+	if got := kafkatest.Consume(t, kafka.DeadLetterTopic(kafka.TopicOrdersCreated), 1); string(got[0].Value) != "{" {
+		t.Errorf("dead letter = %q, want the invalid message", got[0].Value)
+	}
 }
 
 func TestRunRefusesOutdatedDatabase(t *testing.T) {
@@ -74,12 +82,18 @@ func TestRunRefusesOutdatedDatabase(t *testing.T) {
 	}
 }
 
-func startDispatcher(t *testing.T, db *mongo.Database, logger *slog.Logger) {
+func newProducer(t *testing.T) *kafka.Producer {
 	t.Helper()
 	producer, err := kafka.NewProducer([]string{kafkatest.Broker(t)}, kafka.TopicOrdersCreated)
 	if err != nil {
 		t.Fatalf("NewProducer() error: %v", err)
 	}
+	t.Cleanup(producer.Close)
+	return producer
+}
+
+func startDispatcher(t *testing.T, db *mongo.Database, producer *kafka.Producer, logger *slog.Logger) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -89,7 +103,6 @@ func startDispatcher(t *testing.T, db *mongo.Database, logger *slog.Logger) {
 	t.Cleanup(func() {
 		cancel()
 		<-done
-		producer.Close()
 	})
 }
 

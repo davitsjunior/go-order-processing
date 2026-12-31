@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -23,7 +24,10 @@ const (
 	commitTimeout = 2 * time.Second
 	leaveTimeout  = time.Second
 
-	retryDelay = time.Second
+	// A espera dobra a cada falha seguida da mesma mensagem, até o máximo. Um máximo maior
+	// atrasaria a retomada quando o MongoDB ou o Kafka voltasse.
+	minRetryDelay = time.Second
+	maxRetryDelay = 10 * time.Second
 
 	// Tempo sem sinal de vida até o Kafka passar as partições de um consumidor morto a
 	// outro. O padrão, 45 s, atrasaria a retomada. O sinal é enviado em segundo plano, a
@@ -36,15 +40,15 @@ const (
 	fetchMaxPartitionBytes = 64 << 10
 )
 
-// Handler processa o conteúdo de uma mensagem. order.ErrUnprocessable descarta a
-// mensagem; qualquer outro erro faz com que seja tentada de novo.
+// Handler processa o conteúdo de uma mensagem. order.ErrUnprocessable a envia para a DLQ;
+// qualquer outro erro faz com que seja tentada de novo.
 type Handler func(ctx context.Context, message []byte) error
 
 // Consumer lê um tópico como membro de um grupo. As partições são processadas em
 // paralelo; dentro de cada uma, as mensagens seguem a ordem.
 //
-// A posição de leitura só é confirmada depois do processamento. Por isso, nenhuma
-// mensagem se perde em uma queda, mas pode ser entregue mais de uma vez.
+// A posição de leitura só é confirmada depois do processamento ou do envio à DLQ. Por
+// isso, nenhuma mensagem se perde em uma queda, mas pode ser entregue mais de uma vez.
 type Consumer struct {
 	client *kgo.Client
 	topic  string
@@ -63,7 +67,8 @@ type partitionWorker struct {
 	done    chan struct{} // fechado quando o encerramento termina
 }
 
-// NewConsumer cria um Consumer. A conexão só começa em Run.
+// NewConsumer cria um Consumer. A conexão só começa em Run. O tópico DeadLetterTopic(topic)
+// precisa existir: sem ele, uma mensagem rejeitada para a partição até que seja criado.
 func NewConsumer(brokers []string, topic, group string, handle Handler, logger *slog.Logger) (*Consumer, error) {
 	c := &Consumer{topic: topic, handle: handle, logger: logger, workers: map[int32]*partitionWorker{}}
 	client, err := kgo.NewClient(
@@ -81,6 +86,10 @@ func NewConsumer(brokers []string, topic, group string, handle Handler, logger *
 		kgo.OnPartitionsLost(func(_ context.Context, _ *kgo.Client, p map[string][]int32) { c.release(p[topic]) }),
 		kgo.FetchMaxWait(fetchMaxWait),
 		kgo.FetchMaxPartitionBytes(fetchMaxPartitionBytes),
+		// Para o envio à DLQ, pelo mesmo cliente.
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+		kgo.AllowIdempotentProduceCancellation(),
+		kgo.ProducerBatchMaxBytes(deadLetterMaxBytes),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("configure kafka consumer: %w", err)
@@ -203,34 +212,56 @@ func (c *Consumer) work(partition int32, w *partitionWorker) {
 	}
 }
 
-// process insiste na mensagem até concluí-la ou descartá-la, e então confirma sua
+// process insiste na mensagem até concluí-la ou enviá-la à DLQ, e então confirma sua
 // posição. Retorna false se o encerramento foi pedido antes disso.
 func (c *Consumer) process(r *kgo.Record, stop <-chan struct{}) bool {
 	logger := c.logger.With("partition", r.Partition, "offset", r.Offset)
-	for {
-		// O prazo não depende do encerramento: o trabalho já iniciado é concluído.
+	var rejection error // depois de rejeitada, só resta repetir o envio à DLQ
+	for failures := 1; ; failures++ {
+		// O prazo não depende do encerramento: o trabalho já iniciado é concluído. Ele
+		// inclui o envio à DLQ, para que os dois caibam no prazo do Docker.
 		ctx, cancel := context.WithTimeout(context.Background(), handleTimeout)
-		err := c.handle(ctx, r.Value)
+		var err error
+		if rejection == nil {
+			err = c.handle(ctx, r.Value)
+			if errors.Is(err, order.ErrUnprocessable) {
+				rejection = err
+			}
+		}
+		if rejection != nil {
+			err = sendToDeadLetter(ctx, c.client, r, rejection)
+		}
 		cancel()
 		if err == nil {
 			break
 		}
-		if errors.Is(err, order.ErrUnprocessable) {
-			logger.Error("message discarded", "error", err)
-			break
-		}
-		logger.Warn("message failed, will retry", "error", err)
+		delay := retryDelay(failures)
+		logger.Warn("message failed, will retry", "error", err, "delay", delay.String())
 		select {
 		case <-stop:
 			return false
-		case <-time.After(retryDelay):
+		case <-time.After(delay):
 		}
+	}
+	if rejection != nil {
+		logger.Error("message sent to dead letter topic", "topic", DeadLetterTopic(r.Topic), "reason", rejection)
 	}
 	if err := c.commit(r); err != nil {
 		// Não impede de seguir: a próxima confirmação da partição inclui esta.
 		logger.Error("commit offset", "error", err)
 	}
 	return true
+}
+
+// retryDelay sorteia a espera entre metade e o total do valor calculado (jitter), para que
+// os Workers não voltem todos no mesmo instante depois de uma queda.
+func retryDelay(failures int) time.Duration {
+	delay := maxRetryDelay
+	// O limite do deslocamento evita estourar o inteiro após muitas falhas.
+	if shift := failures - 1; shift < 10 {
+		delay = min(minRetryDelay<<shift, maxRetryDelay)
+	}
+	return delay/2 + rand.N(delay/2+1) //nolint:gosec // não é uso criptográfico
 }
 
 // commit insiste por um curto prazo, pois o Kafka recusa confirmações durante parte de

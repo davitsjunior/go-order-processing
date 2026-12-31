@@ -52,6 +52,7 @@ flowchart LR
     D --> K[[Kafka: orders.created.v1]]
     K --> W[Worker]
     W -- novo estado do pedido --> M
+    W -- mensagens rejeitadas --> Q[[Kafka: orders.created.v1.dlq]]
 ```
 
 O `dispatcher` publica os eventos pendentes, usando o `order_id` como chave. Com o Kafka
@@ -85,9 +86,11 @@ se repete.
 
 | Situação | Comportamento |
 |---|---|
-| MongoDB fora do ar | A mesma mensagem é tentada até dar certo |
-| Mensagem repetida de um pedido concluído | Ignorada |
-| Mensagem inválida ou pedido inexistente | Registrada no log como erro e descartada |
+| MongoDB fora do ar | A mesma mensagem é tentada até dar certo, com espera crescente de até 10 s |
+| Mensagem repetida de um pedido em `PROCESSADO` | Ignorada |
+| O processamento falha | Tentado de novo; na 3ª falha, o pedido vira `FALHOU` e a mensagem vai para a DLQ |
+| Mensagem inválida ou pedido inexistente | Enviada à DLQ na hora |
+| DLQ indisponível | A mensagem não é confirmada, e a partição espera a DLQ voltar |
 
 Cada partição é processada em ordem, e as 6 partições, em paralelo: no máximo 3 pedidos por
 segundo. Vários Workers dividem as partições entre si; mais de 6 não aumentam a vazão.
@@ -96,7 +99,38 @@ segundo. Vários Workers dividem as partições entre si; mais de 6 não aumenta
 docker compose up -d --scale worker_service=2
 ```
 
-Para acompanhar os pedidos:
+### Mensagens rejeitadas (DLQ)
+
+A DLQ (*Dead Letter Queue*) é o tópico `orders.created.v1.dlq`. Ele guarda por 30 dias as
+mensagens que o Worker desistiu de processar, com o conteúdo original e estes cabeçalhos:
+
+| Cabeçalho | Conteúdo |
+|---|---|
+| `dlq.reason` | Motivo da rejeição |
+| `dlq.original_topic`, `dlq.original_partition`, `dlq.original_offset` | Posição da mensagem original |
+
+```bash
+docker compose exec message_broker /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic orders.created.v1.dlq --from-beginning \
+  --formatter-property print.headers=true
+```
+
+No pedido, `failures` conta as falhas do processamento, e `last_error` guarda o motivo da
+última. Quedas do Worker ou do banco não contam.
+
+A mesma mensagem pode aparecer mais de uma vez na DLQ. Não há um comando para devolvê-la à
+fila.
+
+> O trabalho simulado nunca falha, então um pedido só chega a `FALHOU` nos testes. Para ver
+> a DLQ funcionando, publique uma mensagem inválida:
+>
+> ```bash
+> echo 'invalida' | docker compose exec -T message_broker \
+>   /opt/kafka/bin/kafka-console-producer.sh \
+>   --bootstrap-server localhost:9092 --topic orders.created.v1
+> ```
+
+### Acompanhar os pedidos
 
 ```bash
 docker compose exec mongodb mongosh order_processing --eval 'db.orders.find({}, {_id: 0})'
@@ -140,7 +174,7 @@ A primeira execução baixa as imagens e pode demorar alguns minutos. Três serv
 executam uma tarefa e terminam, aparecendo como `Exited (0)`:
 
 - `mongodb_init` inicia o replica set.
-- `message_broker_init` cria o tópico do Kafka.
+- `message_broker_init` cria os tópicos do Kafka.
 - `migrate` cria e atualiza a estrutura do banco. Veja [Migrations](docs/MIGRATIONS.md).
 
 | Serviço | Endereço na sua máquina | Endereço entre contêineres |

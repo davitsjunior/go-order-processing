@@ -108,13 +108,18 @@ func (s *OrderStore) inTransaction(ctx context.Context, fn func(ctx context.Cont
 	return err
 }
 
-// StartProcessing assume o pedido e soma 1 em attempts. Pedidos sem esse campo contam
-// como zero, por isso ele não precisou de migration.
-func (s *OrderStore) StartProcessing(ctx context.Context, orderID string) (int, bool, error) {
+// processingFields são os campos do processamento. Os que faltam em um pedido contam como
+// zero, por isso não precisaram de migration.
+type processingFields struct {
+	Status   order.Status `bson:"status"`
+	Attempts int          `bson:"attempts"`
+	Failures int          `bson:"failures"`
+}
+
+// StartProcessing assume o pedido e soma 1 em attempts.
+func (s *OrderStore) StartProcessing(ctx context.Context, orderID string) (order.Claim, error) {
 	orders := s.db.Collection(ordersCollection)
-	var doc struct {
-		Attempts int `bson:"attempts"`
-	}
+	var doc processingFields
 	err := orders.FindOneAndUpdate(ctx,
 		bson.D{
 			{Key: "order_id", Value: orderID},
@@ -127,36 +132,59 @@ func (s *OrderStore) StartProcessing(ctx context.Context, orderID string) (int, 
 		options.FindOneAndUpdate().SetReturnDocument(options.After),
 	).Decode(&doc)
 	if err == nil {
-		return doc.Attempts, true, nil
+		return order.Claim{Attempt: doc.Attempts, Failures: doc.Failures, Status: doc.Status}, nil
 	}
 	if !errors.Is(err, mongo.ErrNoDocuments) {
-		return 0, false, fmt.Errorf("claim order: %w", err)
+		return order.Claim{}, fmt.Errorf("claim order: %w", err)
 	}
 
 	// Nada encontrado: o pedido já foi concluído ou não existe?
-	err = orders.FindOne(ctx, bson.D{{Key: "order_id", Value: orderID}}).Err()
+	err = orders.FindOne(ctx, bson.D{{Key: "order_id", Value: orderID}}).Decode(&doc)
 	if errors.Is(err, mongo.ErrNoDocuments) {
-		return 0, false, order.ErrNotFound
+		return order.Claim{}, order.ErrNotFound
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("find order: %w", err)
+		return order.Claim{}, fmt.Errorf("find order: %w", err)
 	}
-	return 0, false, nil
+	return order.Claim{Failures: doc.Failures, Status: doc.Status}, nil
 }
 
 // FinishProcessing só conclui o pedido se attempt ainda for a tentativa atual. Um Worker
 // que travou e foi substituído não altera o trabalho de quem assumiu.
 func (s *OrderStore) FinishProcessing(ctx context.Context, orderID string, attempt int) (bool, error) {
+	updated, err := s.updateAttempt(ctx, orderID, attempt, bson.D{{Key: "status", Value: order.StatusProcessed}})
+	if err != nil {
+		return false, fmt.Errorf("finish order: %w", err)
+	}
+	return updated, nil
+}
+
+// RecordFailure pode gravar o total de falhas recebido, em vez de somar no banco: só a
+// tentativa atual grava, então ninguém o alterou desde StartProcessing.
+func (s *OrderStore) RecordFailure(ctx context.Context, orderID string, attempt int, f order.Failure) (bool, error) {
+	updated, err := s.updateAttempt(ctx, orderID, attempt, bson.D{
+		{Key: "status", Value: f.Status},
+		{Key: "failures", Value: f.Failures},
+		{Key: "last_error", Value: f.Reason},
+	})
+	if err != nil {
+		return false, fmt.Errorf("record order failure: %w", err)
+	}
+	return updated, nil
+}
+
+// updateAttempt altera o pedido somente se attempt ainda for a tentativa atual.
+func (s *OrderStore) updateAttempt(ctx context.Context, orderID string, attempt int, fields bson.D) (bool, error) {
 	result, err := s.db.Collection(ordersCollection).UpdateOne(ctx,
 		bson.D{
 			{Key: "order_id", Value: orderID},
 			{Key: "status", Value: order.StatusProcessing},
 			{Key: "attempts", Value: attempt},
 		},
-		bson.D{{Key: "$set", Value: bson.D{{Key: "status", Value: order.StatusProcessed}}}},
+		bson.D{{Key: "$set", Value: fields}},
 	)
 	if err != nil {
-		return false, fmt.Errorf("finish order: %w", err)
+		return false, err
 	}
 	return result.MatchedCount == 1, nil
 }
