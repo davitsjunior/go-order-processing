@@ -15,6 +15,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/davitsjunior/go-order-processing/internal/auth"
 	"github.com/davitsjunior/go-order-processing/internal/config"
 	"github.com/davitsjunior/go-order-processing/internal/httpapi"
 	"github.com/davitsjunior/go-order-processing/internal/migrations"
@@ -66,6 +67,7 @@ func run(ctx context.Context, getenv func(string) string, logOutput io.Writer) (
 
 	srv := httpapi.NewServer(cfg.HTTPAddr, httpapi.Dependencies{
 		Orders: order.NewService(mongodb.NewOrderStore(db)),
+		Tokens: auth.NewVerifier(cfg.Auth),
 		Ready:  func(ctx context.Context) error { return mongodb.Ping(ctx, client) },
 		Logger: logger,
 	})

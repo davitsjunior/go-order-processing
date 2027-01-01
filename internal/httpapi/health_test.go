@@ -13,9 +13,14 @@ import (
 
 func doRequest(t *testing.T, method, path, body string, deps Dependencies) *httptest.ResponseRecorder {
 	t.Helper()
+	// Por padrão, todo token é aceito; auth_test.go trata dos demais casos.
+	deps.Tokens = verifyFunc(func(context.Context, string) (string, error) { return "user-1", nil })
 	deps.Logger = cmp.Or(deps.Logger, slog.New(slog.DiscardHandler))
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
+	if strings.HasPrefix(path, "/orders") {
+		req.Header.Set("Authorization", "Bearer token")
+	}
 	NewServer(":0", deps).Handler.ServeHTTP(rec, req)
 	return rec
 }

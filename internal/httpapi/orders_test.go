@@ -141,7 +141,7 @@ func TestCreateOrderCancelsSlowOperation(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/orders", strings.NewReader(`{"product":"A","quantity":1}`))
 
-	handleCreateOrder(slow, 10*time.Millisecond, slog.New(slog.DiscardHandler))(rec, req)
+	handleCreateOrder(slow, 10*time.Millisecond, slog.New(slog.DiscardHandler))(rec, req, "user-1")
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)

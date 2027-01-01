@@ -27,6 +27,11 @@ func writeError(w http.ResponseWriter, r *http.Request, logger *slog.Logger, sta
 	writeJSON(w, r, logger, status, errorResponse{Error: detail})
 }
 
+func writeUnavailable(w http.ResponseWriter, r *http.Request, logger *slog.Logger) {
+	writeError(w, r, logger, http.StatusServiceUnavailable,
+		errorDetail{Code: "unavailable", Message: "service is temporarily unavailable"})
+}
+
 func writeJSON(w http.ResponseWriter, r *http.Request, logger *slog.Logger, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

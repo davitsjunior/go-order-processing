@@ -12,10 +12,12 @@ São quatro executáveis Go, compilados pelo mesmo `Dockerfile`:
 | `migrate` | Atualiza a estrutura do banco e termina |
 
 ```
+deploy/keycloak/       configuração importada pelo Keycloak
 cmd/                   um main.go por executável: configuração e montagem
 internal/order/        regras do pedido, criação e processamento
 internal/outbox/       publicação dos eventos
-internal/httpapi/      rotas, validação da entrada e respostas
+internal/httpapi/      rotas, autenticação, validação da entrada e respostas
+internal/auth/         validação do token
 internal/mongodb/      acesso ao MongoDB
 internal/kafka/        produtor, consumidor e DLQ
 internal/migrations/   migrations e seu executor
@@ -36,7 +38,9 @@ sequenceDiagram
     participant D as Dispatcher
     participant K as Kafka
     participant W as Worker
-    C->>A: POST /orders
+    Note over C: já obteve um token no Keycloak
+    C->>A: POST /orders, com o token
+    A->>A: valida o token
     A->>M: grava pedido (CRIADO) e evento, em uma transação
     A-->>C: 201 com order_id
     D->>M: reserva eventos pendentes
@@ -84,6 +88,7 @@ A mensagem publicada em `orders.created.v1`, com o `order_id` como chave:
 | Falha | Consequência |
 |---|---|
 | MongoDB fora do ar | A API responde 503 e `/health/ready` também. O Worker tenta até o banco voltar |
+| Keycloak fora do ar | Não é possível obter tokens novos. Os já emitidos são aceitos até vencer, desde que a API já tenha a chave; sem ela, responde 503 |
 | Kafka fora do ar | A API continua aceitando pedidos. Os eventos são publicados quando ele volta |
 | Dispatcher cai após publicar e antes de registrar | O evento é publicado de novo, e o Worker ignora a repetição |
 | Worker cai durante o processamento | A mensagem é entregue a outro Worker, que retoma o pedido |
@@ -91,6 +96,27 @@ A mensagem publicada em `orders.created.v1`, com o `order_id` como chave:
 | O processamento falha | É tentado de novo; na 3ª falha, o pedido vira `FALHOU` e a mensagem vai para a DLQ |
 | Mensagem inválida ou pedido inexistente | A mensagem vai para a DLQ na hora |
 | DLQ indisponível | A mensagem não é confirmada, e a partição espera |
+
+### Autenticação
+
+O Keycloak confere a senha e emite um JWT: um token assinado, que qualquer um lê, mas ninguém
+altera sem invalidar a assinatura. A API o valida sozinha, com a chave pública do Keycloak:
+
+| Verificação | O que impede |
+|---|---|
+| Assinatura, somente RS256 | Tokens forjados ou alterados |
+| `iss` | Tokens de outro emissor |
+| `aud` | Tokens emitidos para outra aplicação |
+| `exp` | Tokens vencidos |
+| `sub` presente | Tokens sem usuário |
+
+As chaves ficam em memória e são buscadas de novo quando aparece uma assinatura desconhecida, o
+que cobre a troca de chaves. O motivo da recusa vai só para o log, sem o token.
+
+O `iss` usa o endereço visto pelo cliente (`localhost`), que não funciona dentro do Docker. Por
+isso, o endereço das chaves é configurado à parte.
+
+Os health checks não exigem token.
 
 ### Publicação: Transactional Outbox
 
@@ -158,6 +184,8 @@ docker compose exec message_broker /opt/kafka/bin/kafka-console-consumer.sh \
 | Dispatcher consulta o banco | Simples e fácil de recuperar após uma queda | *Change Streams*: menor atraso, mas exige guardar a posição de leitura |
 | Contador `attempts` no pedido | Uma condição na gravação resolve repetição e concorrência | Coleção de eventos processados: mais gravações e outra transação |
 | Repetir no próprio Worker | Esperas curtas, sem tópicos extras | Tópicos de *retry*: não seguram a partição, mas perdem a ordem |
+| Validar o token na própria API | Não depende do Keycloak a cada requisição | Consultá-lo sempre: permitiria revogar um token na hora; aqui, ele vale até vencer |
+| Biblioteca `go-oidc` | Confere o token e renova as chaves | `golang-jwt`: popular, mas a busca das chaves ficaria por nossa conta |
 | Migrations próprias, em Go | Histórico por migration e trava entre execuções | golang-migrate: pronto, mas guarda só a versão atual |
 | `net/http` e `log/slog`, da biblioteca padrão | Bastam para três rotas | Frameworks: mais recursos e mais dependências |
 | UUID versão 7 | Começa pelo horário, e os novos ficam próximos no índice | UUID versão 4: não revela o horário de criação |
@@ -174,5 +202,9 @@ docker compose exec message_broker /opt/kafka/bin/kafka-console-consumer.sh \
 - **Pedido que derruba o Worker:** quedas não contam como falha, então ele seria tentado sem
   limite.
 - **Observabilidade:** há logs estruturados e health checks, mas não métricas nem rastreamento.
-- **Segurança:** a API não tem autenticação, e MongoDB e Kafka não exigem senha. O ambiente não
-  serve para produção.
+- **Revogação:** um token já emitido vale até vencer, em 15 minutos, mesmo que o usuário seja
+  bloqueado.
+- **Tokens com assinatura desconhecida** fazem a API buscar as chaves de novo. Buscas simultâneas
+  são unidas em uma só, mas não há limite de requisições.
+- **Segurança do ambiente:** o Keycloak roda em modo de desenvolvimento, com uma senha pública, e
+  MongoDB e Kafka não exigem senha. O ambiente não serve para produção.

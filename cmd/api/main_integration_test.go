@@ -14,21 +14,32 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 
+	"github.com/davitsjunior/go-order-processing/internal/auth"
+	"github.com/davitsjunior/go-order-processing/internal/authtest"
 	"github.com/davitsjunior/go-order-processing/internal/migrations"
 	"github.com/davitsjunior/go-order-processing/internal/mongotest"
 )
 
+const validOrder = `{"product":"Teclado","quantity":2}`
+
 func TestRunCreatesOrderAndStopsOnSIGTERM(t *testing.T) {
 	db := newMigratedDatabase(t)
 	addr := freeAddr(t)
+	issuer := authtest.NewIssuer(t)
 	result := make(chan error, 1)
-	go func() { result <- run(t.Context(), env(t, addr, db), io.Discard) }()
+	go func() { result <- run(t.Context(), env(addr, mongotest.URI(t), db, issuer.Config()), io.Discard) }()
 	waitUntilListening(t, addr)
 
-	if status := request(t, http.MethodGet, "http://"+addr+"/health/ready", ""); status != http.StatusOK {
+	if status := request(t, http.MethodGet, "http://"+addr+"/health/ready", "", ""); status != http.StatusOK {
 		t.Errorf("ready status = %d, want %d", status, http.StatusOK)
 	}
-	if status := request(t, http.MethodPost, "http://"+addr+"/orders", `{"product":"Teclado","quantity":2}`); status != http.StatusCreated {
+	expired := issuer.Token(t, "user-1", map[string]any{"exp": 1})
+	for _, token := range []string{"", expired} { // não podem gravar nada
+		if status := request(t, http.MethodPost, "http://"+addr+"/orders", validOrder, token); status != http.StatusUnauthorized {
+			t.Errorf("create status with token %q = %d, want %d", token, status, http.StatusUnauthorized)
+		}
+	}
+	if status := request(t, http.MethodPost, "http://"+addr+"/orders", validOrder, issuer.Token(t, "user-1", nil)); status != http.StatusCreated {
 		t.Errorf("create status = %d, want %d", status, http.StatusCreated)
 	}
 	for _, collection := range []string{"orders", "outbox"} {
@@ -51,14 +62,14 @@ func TestRunReturnsErrorWhenAddressInUse(t *testing.T) {
 	ln := listen(t)
 	defer func() { _ = ln.Close() }()
 
-	err := run(t.Context(), env(t, ln.Addr().String(), db), io.Discard)
+	err := run(t.Context(), env(ln.Addr().String(), mongotest.URI(t), db, authtest.NewIssuer(t).Config()), io.Discard)
 	if !errors.Is(err, syscall.EADDRINUSE) {
 		t.Errorf("run() = %v, want %v", err, syscall.EADDRINUSE)
 	}
 }
 
 func TestRunRefusesOutdatedDatabase(t *testing.T) {
-	err := run(t.Context(), env(t, freeAddr(t), mongotest.NewDatabase(t)), io.Discard)
+	err := run(t.Context(), env(freeAddr(t), mongotest.URI(t), mongotest.NewDatabase(t), authtest.NewIssuer(t).Config()), io.Discard)
 	if !errors.Is(err, migrations.ErrOutdated) {
 		t.Errorf("run() = %v, want %v", err, migrations.ErrOutdated)
 	}
@@ -81,11 +92,14 @@ func newMigratedDatabase(t *testing.T) *mongo.Database {
 // de 5 s por conexões assim, o que tornaria o teste de encerramento instável.
 var client = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: testTimeout}
 
-func request(t *testing.T, method, url, body string) int {
+func request(t *testing.T, method, url, body, token string) int {
 	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, url, strings.NewReader(body))
 	if err != nil {
 		t.Fatalf("build request: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -95,8 +109,10 @@ func request(t *testing.T, method, url, body string) int {
 	return resp.StatusCode
 }
 
-func env(t *testing.T, addr string, db *mongo.Database) func(string) string {
-	t.Helper()
-	values := map[string]string{"HTTP_ADDR": addr, "MONGO_URI": mongotest.URI(t), "MONGO_DATABASE": db.Name()}
+func env(addr, mongoURI string, db *mongo.Database, cfg auth.Config) func(string) string {
+	values := map[string]string{
+		"HTTP_ADDR": addr, "MONGO_URI": mongoURI, "MONGO_DATABASE": db.Name(),
+		"AUTH_ISSUER_URL": cfg.IssuerURL, "AUTH_JWKS_URL": cfg.JWKSURL, "AUTH_AUDIENCE": cfg.Audience,
+	}
 	return func(key string) string { return values[key] }
 }
