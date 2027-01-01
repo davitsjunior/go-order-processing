@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/davitsjunior/go-order-processing/internal/auth"
 )
 
 const (
@@ -27,6 +30,7 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	MongoURI        string
 	MongoDatabase   string
+	Auth            auth.Config
 }
 
 // Load monta a configuração a partir de getenv (em produção, os.Getenv).
@@ -43,12 +47,19 @@ func Load(getenv func(string) string) (Config, error) {
 	level, levelErr := parseLogLevel(valueOr("LOG_LEVEL", defaultLogLevel))
 	timeout, timeoutErr := parsePositiveDuration(valueOr("SHUTDOWN_TIMEOUT", defaultShutdownTimeout))
 	uri, uriErr := requireMongoURI(getenv)
+	// Sem padrões: aceitar tokens do emissor errado seria uma falha de segurança.
+	issuer, issuerErr := parseHTTPURL(getenv("AUTH_ISSUER_URL"))
+	jwks, jwksErr := parseHTTPURL(getenv("AUTH_JWKS_URL"))
+	audience, audienceErr := require(getenv("AUTH_AUDIENCE"))
 
 	if err := errors.Join(
 		wrap("HTTP_ADDR", addrErr),
 		wrap("LOG_LEVEL", levelErr),
 		wrap("SHUTDOWN_TIMEOUT", timeoutErr),
 		wrap("MONGO_URI", uriErr),
+		wrap("AUTH_ISSUER_URL", issuerErr),
+		wrap("AUTH_JWKS_URL", jwksErr),
+		wrap("AUTH_AUDIENCE", audienceErr),
 	); err != nil {
 		return Config{}, err
 	}
@@ -59,6 +70,7 @@ func Load(getenv func(string) string) (Config, error) {
 		ShutdownTimeout: timeout,
 		MongoURI:        uri,
 		MongoDatabase:   valueOr("MONGO_DATABASE", defaultMongoDatabase),
+		Auth:            auth.Config{IssuerURL: issuer, JWKSURL: jwks, Audience: audience},
 	}, nil
 }
 
@@ -130,11 +142,28 @@ func parseBrokers(value string) ([]string, error) {
 
 // requireMongoURI não presume um padrão: ele poderia levar ao banco errado.
 func requireMongoURI(getenv func(string) string) (string, error) {
-	uri := getenv("MONGO_URI")
-	if uri == "" {
+	return require(getenv("MONGO_URI"))
+}
+
+func require(value string) (string, error) {
+	if value == "" {
 		return "", errors.New("is required")
 	}
-	return uri, nil
+	return value, nil
+}
+
+func parseHTTPURL(value string) (string, error) {
+	if _, err := require(value); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(value)
+	if err != nil {
+		return "", err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("must be an absolute http or https URL, got %q", value)
+	}
+	return value, nil
 }
 
 func wrap(key string, err error) error {

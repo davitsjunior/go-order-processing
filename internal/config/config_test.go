@@ -2,15 +2,30 @@ package config
 
 import (
 	"log/slog"
+	"maps"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/davitsjunior/go-order-processing/internal/auth"
 )
 
 func envFrom(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
 }
+
+// required tem as variáveis da API que não possuem padrão.
+func required(changes map[string]string) map[string]string {
+	env := map[string]string{
+		"MONGO_URI": "mongodb://db", "AUTH_ISSUER_URL": "http://localhost/realms/r",
+		"AUTH_JWKS_URL": "https://keycloak/certs", "AUTH_AUDIENCE": "api",
+	}
+	maps.Copy(env, changes)
+	return env
+}
+
+var wantAuth = auth.Config{IssuerURL: "http://localhost/realms/r", JWKSURL: "https://keycloak/certs", Audience: "api"}
 
 func TestLoadValid(t *testing.T) {
 	tests := map[string]struct {
@@ -18,20 +33,20 @@ func TestLoadValid(t *testing.T) {
 		want Config
 	}{
 		"defaults": {
-			env: map[string]string{"MONGO_URI": "mongodb://db"},
+			env: required(nil),
 			want: Config{
 				HTTPAddr: ":8080", LogLevel: slog.LevelInfo, ShutdownTimeout: 8 * time.Second,
-				MongoURI: "mongodb://db", MongoDatabase: "order_processing",
+				MongoURI: "mongodb://db", MongoDatabase: "order_processing", Auth: wantAuth,
 			},
 		},
 		"custom values": {
-			env: map[string]string{
+			env: required(map[string]string{
 				"HTTP_ADDR": "127.0.0.1:9090", "LOG_LEVEL": "debug", "SHUTDOWN_TIMEOUT": "500ms",
-				"MONGO_URI": "mongodb://db", "MONGO_DATABASE": "other",
-			},
+				"MONGO_DATABASE": "other",
+			}),
 			want: Config{
 				HTTPAddr: "127.0.0.1:9090", LogLevel: slog.LevelDebug, ShutdownTimeout: 500 * time.Millisecond,
-				MongoURI: "mongodb://db", MongoDatabase: "other",
+				MongoURI: "mongodb://db", MongoDatabase: "other", Auth: wantAuth,
 			},
 		},
 	}
@@ -59,13 +74,16 @@ func TestLoadInvalid(t *testing.T) {
 		"zero duration":         {"SHUTDOWN_TIMEOUT", "0s"},
 		"negative duration":     {"SHUTDOWN_TIMEOUT", "-1s"},
 		"missing mongo URI":     {"MONGO_URI", ""},
+		"missing issuer":        {"AUTH_ISSUER_URL", ""},
+		"issuer without scheme": {"AUTH_ISSUER_URL", "localhost:8180"},
+		"keys by file":          {"AUTH_JWKS_URL", "file:///certs"},
+		"malformed URL":         {"AUTH_JWKS_URL", "http://a b"},
+		"missing audience":      {"AUTH_AUDIENCE", ""},
 	}
 
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			env := map[string]string{"MONGO_URI": "mongodb://db"}
-			env[tt.key] = tt.value
-			_, err := Load(envFrom(env))
+			_, err := Load(envFrom(required(map[string]string{tt.key: tt.value})))
 			if err == nil {
 				t.Fatalf("Load() with %s=%q: expected error", tt.key, tt.value)
 			}
@@ -83,7 +101,7 @@ func TestLoadReportsAllErrors(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load() expected error")
 	}
-	for _, key := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "MONGO_URI"} {
+	for _, key := range []string{"HTTP_ADDR", "LOG_LEVEL", "SHUTDOWN_TIMEOUT", "MONGO_URI", "AUTH_ISSUER_URL", "AUTH_JWKS_URL", "AUTH_AUDIENCE"} {
 		if !strings.Contains(err.Error(), key) {
 			t.Errorf("error %q does not mention %s", err, key)
 		}

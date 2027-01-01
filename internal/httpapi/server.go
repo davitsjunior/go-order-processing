@@ -19,6 +19,7 @@ const (
 // Dependencies reúne o que as rotas utilizam.
 type Dependencies struct {
 	Orders OrderCreator
+	Tokens TokenVerifier
 	Ready  func(context.Context) error // retorna erro se a API não puder atender
 	Logger *slog.Logger
 }
@@ -40,6 +41,6 @@ func newRouter(deps Dependencies) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /health/live", handleLive(deps.Logger))
 	mux.Handle("GET /health/ready", handleReady(deps.Ready, deps.Logger))
-	mux.Handle("POST /orders", handleCreateOrder(deps.Orders, createOrderTimeout, deps.Logger))
+	mux.Handle("POST /orders", requireUser(deps.Tokens, handleCreateOrder(deps.Orders, createOrderTimeout, deps.Logger), deps.Logger))
 	return mux
 }

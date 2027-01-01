@@ -6,7 +6,7 @@ info:
 servers:
   - url: http://localhost:8080
     description: Ambiente do Docker Compose
-security: [] # a API não tem autenticação
+security: [] # só as rotas de pedidos exigem token
 tags:
   - name: Pedidos
   - name: Saúde
@@ -16,6 +16,8 @@ paths:
       tags: [Pedidos]
       operationId: createOrder
       summary: Cria um pedido
+      security:
+        - bearerAuth: []
       description: |
         O 201 significa que o pedido e o evento que pede seu processamento foram gravados
         juntos. O processamento acontece depois.
@@ -48,6 +50,19 @@ paths:
                 error:
                   code: invalid_json
                   message: body must be a JSON object with only product (string) and quantity (integer)
+        "401":
+          description: Token ausente, inválido ou vencido
+          headers:
+            WWW-Authenticate:
+              description: '`Bearer`, com `error="invalid_token"` se um token foi enviado'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              example:
+                error: { code: unauthorized, message: a valid bearer token is required }
         "413":
           description: Corpo acima de 16 KiB
           content:
@@ -77,7 +92,7 @@ paths:
               example:
                 error: { code: internal_error, message: internal server error }
         "503":
-          description: O banco não respondeu a tempo
+          description: O banco não respondeu a tempo, ou não foi possível verificar o token
           content:
             application/json:
               schema:
@@ -119,6 +134,12 @@ paths:
                 $ref: "#/components/schemas/Health"
               example: { status: unavailable }
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Token de acesso emitido pelo Keycloak, com `aud` igual a `orders-api`.
   schemas:
     CreateOrderRequest:
       type: object
@@ -152,7 +173,7 @@ components:
             code:
               type: string
               description: Estável, para ser lido por programas.
-              enum: [invalid_json, body_too_large, validation_failed, unavailable, internal_error]
+              enum: [invalid_json, unauthorized, body_too_large, validation_failed, unavailable, internal_error]
             message:
               type: string
               description: Para pessoas; pode mudar.

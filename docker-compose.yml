@@ -10,10 +10,18 @@ services:
         SERVICE: api
     environment:
       MONGO_URI: mongodb://mongodb:27017/?replicaSet=rs0
+      # O token traz o endereço usado pelo cliente; as chaves são lidas pela rede interna.
+      AUTH_ISSUER_URL: http://localhost:${KEYCLOAK_PORT:-8180}/realms/orders
+      AUTH_JWKS_URL: http://keycloak:8080/realms/orders/protocol/openid-connect/certs
+      AUTH_AUDIENCE: orders-api
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       migrate:
         condition: service_completed_successfully
+      # A API não precisa dele para iniciar. A espera garante que, com o ambiente no ar, já
+      # seja possível obter um token.
+      keycloak:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${API_PORT:-8080}:8080"
     healthcheck:
@@ -60,6 +68,36 @@ services:
       message_broker_init:
         condition: service_completed_successfully
     mem_limit: 128m
+    restart: on-failure
+
+  # Emite os tokens. Sem volume: as chaves mudam e a configuração é importada de novo sempre
+  # que o contêiner é recriado. Não há usuário administrador.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8180}
+      JAVA_OPTS_KC_HEAP: -Xms128m -Xmx384m
+    ports:
+      - "127.0.0.1:${KEYCLOAK_PORT:-8180}:8080"
+    volumes:
+      - ./deploy/keycloak:/opt/keycloak/data/import:ro
+    healthcheck:
+      # A imagem não tem curl nem wget; o bash abre a conexão.
+      test:
+        - CMD
+        - /bin/bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8080 &&
+          printf 'GET /realms/orders HTTP/1.0\r\n\r\n' >&3 &&
+          read -r _ status _ <&3 && [ "$$status" = 200 ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+      start_interval: 2s
+    mem_limit: 768m
     restart: on-failure
 
   mongodb:

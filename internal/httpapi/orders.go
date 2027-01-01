@@ -32,8 +32,8 @@ type createOrderResponse struct {
 	OrderID string `json:"order_id"`
 }
 
-func handleCreateOrder(orders OrderCreator, timeout time.Duration, logger *slog.Logger) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
+func handleCreateOrder(orders OrderCreator, timeout time.Duration, logger *slog.Logger) userHandler {
+	return func(w http.ResponseWriter, r *http.Request, userID string) {
 		var req createOrderRequest
 		if err := decodeJSON(w, r, &req); err != nil {
 			var tooLarge *http.MaxBytesError
@@ -57,7 +57,7 @@ func handleCreateOrder(orders OrderCreator, timeout time.Duration, logger *slog.
 			return
 		}
 
-		logger.InfoContext(r.Context(), "order created", "order_id", o.ID)
+		logger.InfoContext(r.Context(), "order created", "order_id", o.ID, "user_id", userID)
 		writeJSON(w, r, logger, http.StatusCreated, createOrderResponse{OrderID: o.ID})
 	}
 }
@@ -77,8 +77,7 @@ func writeCreateOrderError(w http.ResponseWriter, r *http.Request, logger *slog.
 	// A causa fica só no log: poderia expor detalhes internos ao cliente.
 	logger.ErrorContext(r.Context(), "create order", "error", err)
 	if errors.Is(err, context.DeadlineExceeded) {
-		writeError(w, r, logger, http.StatusServiceUnavailable,
-			errorDetail{Code: "unavailable", Message: "service is temporarily unavailable"})
+		writeUnavailable(w, r, logger)
 		return
 	}
 	writeError(w, r, logger, http.StatusInternalServerError,

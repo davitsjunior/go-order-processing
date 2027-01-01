@@ -1,8 +1,9 @@
 .DEFAULT_GOAL := help
 
-# Banco e broker usados pelos comandos que executam fora do Docker; por padrão, os do Compose.
+# Banco, broker e Keycloak usados pelos comandos que executam fora do Docker; por padrão, os do Compose.
 MONGO_URI ?= mongodb://localhost:27017/?directConnection=true
 KAFKA_BROKERS ?= localhost:29092
+KEYCLOAK_REALM ?= http://localhost:8180/realms/orders
 
 .PHONY: help run run-dispatcher run-worker build test test-integration lint migrate-up migrate-status up down logs
 
@@ -10,7 +11,8 @@ help: ## Lista os comandos disponíveis
 	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:.*## /\t/'
 
 run: ## Executa a API localmente
-	MONGO_URI="$(MONGO_URI)" go run ./cmd/api
+	MONGO_URI="$(MONGO_URI)" AUTH_ISSUER_URL="$(KEYCLOAK_REALM)" AUTH_AUDIENCE=orders-api \
+		AUTH_JWKS_URL="$(KEYCLOAK_REALM)/protocol/openid-connect/certs" go run ./cmd/api
 
 run-dispatcher: ## Executa o Dispatcher localmente
 	MONGO_URI="$(MONGO_URI)" KAFKA_BROKERS="$(KAFKA_BROKERS)" go run ./cmd/dispatcher
